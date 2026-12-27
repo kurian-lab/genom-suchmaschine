@@ -3,7 +3,7 @@ import uuid
 from dataclasses import dataclass, field
 
 from dotenv import find_dotenv, load_dotenv
-from openai import OpenAI
+from openai import AsyncOpenAI, OpenAI
 
 
 @dataclass(frozen=True)
@@ -65,6 +65,14 @@ class OpenCodeConfig:
     def client(self) -> OpenAI:
         """Create an OpenAI SDK client configured for OpenCode."""
         return OpenAI(
+            api_key=self.api_key,
+            base_url=self.base_url,
+            default_headers={"x-opencode-session": self.session_id},
+        )
+
+    def async_client(self) -> AsyncOpenAI:
+        """Create an async OpenAI SDK client configured for OpenCode."""
+        return AsyncOpenAI(
             api_key=self.api_key,
             base_url=self.base_url,
             default_headers={"x-opencode-session": self.session_id},

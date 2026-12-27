@@ -4,7 +4,7 @@ import uuid
 from contextlib import chdir
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 from click.testing import CliRunner
 from dotenv import load_dotenv
@@ -104,16 +104,31 @@ class OpenCodeConfigTests(unittest.TestCase):
         self.assertEqual(result.exit_code, 1)
         self.assertIn("Error: OPENCODE_API_KEY is not set", result.output)
 
-    def test_cli_still_accepts_text_and_files(self) -> None:
+    def test_async_client_configuration_without_network(self) -> None:
+        config = get_config_llm()
+        with patch("config.AsyncOpenAI") as client:
+            self.assertIs(config.async_client(), client.return_value)
+            client.assert_called_once_with(
+                api_key="test-key",
+                base_url=config.base_url,
+                default_headers={"x-opencode-session": config.session_id},
+            )
+
+    @patch("main.Sucher.run", new_callable=AsyncMock, return_value="Agent response")
+    def test_cli_still_accepts_text_and_files(self, run: AsyncMock) -> None:
         runner = CliRunner()
         result = runner.invoke(main, ["--prompt", "Hello world"])
-        self.assertEqual(result.exit_code, 0)
-        self.assertEqual(result.output, "Hello world\n")
+        self.assertEqual(result.exit_code, 0, result.output)
+        self.assertEqual(result.stdout, "Agent response\n")
+        self.assertIn("Using: big-pickle", result.stderr)
+        run.assert_awaited_once_with("Hello world")
+        run.reset_mock()
         with TemporaryDirectory() as directory, chdir(directory):
             Path("input.txt").write_text("File contents", encoding="utf-8")
             result = runner.invoke(main, ["--prompt", "input.txt"])
-            self.assertEqual(result.exit_code, 0)
-            self.assertEqual(result.output, "File contents\n")
+            self.assertEqual(result.exit_code, 0, result.output)
+            self.assertEqual(result.stdout, "Agent response\n")
+            run.assert_awaited_once_with("File contents")
 
 
 if __name__ == "__main__":

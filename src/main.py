@@ -1,9 +1,11 @@
 import asyncio
 from pathlib import Path
-from profile import run
+
 
 import click
+from openai import OpenAIError
 
+from agents.sucher.sucher import Sucher
 from config import get_config_llm
 
 
@@ -23,14 +25,19 @@ def main(prompt: str) -> None:
 
     try:
         config_model = get_config_llm()
-        print(f"Using OpenCode model: {config_model.model}")
-
-        task = asyncio
         
-    except RuntimeError as exc:
+        click.echo(f"Using: {config_model.model}", err=True)
+        
+        agent = Sucher(config_model)
+        task = asyncio.run(agent.run(prompt))
+        if agent.partial_reason:
+            click.echo(f"Warning: Partial report — {agent.partial_reason}", err=True)
+        click.echo(f"Research evidence: {agent.runtime.workspace}", err=True)
+        
+    except (RuntimeError, OpenAIError, OSError) as exc:
         raise click.ClickException(str(exc)) from exc
 
-    click.echo(prompt)
+    click.echo(task)
 
 
 if __name__ == "__main__":

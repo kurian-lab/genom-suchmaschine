@@ -7,7 +7,11 @@ requires-python = ">=3.12"
 dependencies = [
     "click>=8.1",
     "openai>=1.0.0",
-    "python-dotenv>=1.0.1",
+    "python-dotenv>=1.2.0",
+    "biopython>=1.81",
+    "requests>=2.31,<3",
+    "beautifulsoup4>=4.12,<5",
+    "httpx>=0.27,<1",
 ]
 
 [project.scripts]
@@ -20,3 +24,11 @@ build-backend = "setuptools.build_meta"
 [tool.setuptools]
 package-dir = {"" = "src"}
 py-modules = ["config", "main"]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+include = ["agents", "agents.*", "skills"]
+
+[tool.setuptools.package-data]
+"agents.sucher" = ["AGENTS.md"]
+"skills" = ["*.md", "**/*.md", "**/*.py", "**/*.txt", "**/*.csv", "**/*.toml"]
