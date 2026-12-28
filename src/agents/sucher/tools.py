@@ -125,6 +125,24 @@ class ToolRuntime:
         self.skill_timeout = skill_timeout
         self.coverage = CoverageLedger(self.workspace)
         self.collection_pass_finished = False
+        self.activity: str | None = None
+        self.progress_phase = "research"
+        self.progress_coverage: dict = {}
+        self.on_progress = None
+        self.active_progress_file: Path | None = None
+
+    def export_progress(self) -> dict:
+        if self.active_progress_file is None:
+            return {}
+        try:
+            with self.active_progress_file.open(encoding="utf-8") as stream:
+                value = json.loads(stream.read(4096))
+            keys = ("search_pages", "search_hits", "projects_written")
+            if isinstance(value, dict) and all(type(value.get(key)) is int and value[key] >= 0 for key in keys):
+                return {key: value[key] for key in keys}
+        except (OSError, ValueError):
+            pass
+        return {}
 
     def catalog(self) -> str:
         return "\n".join(f"- {name}: {description}" for name, description in SKILLS.items())
@@ -143,6 +161,32 @@ class ToolRuntime:
         return name
 
     async def execute(self, name: str, arguments: str) -> str:
+        previous = self.activity
+        # Progress labels never include prompts, URLs, credentials or arbitrary args.
+        self.activity = name if name in {tool["function"]["name"] for tool in TOOLS} else "unknown tool"
+        try:
+            args = json.loads(arguments)
+            if name == "complete_collection":
+                self.progress_phase = "collection"
+            elif name == "run_skill" and isinstance(args, dict):
+                skill = args.get("skill")
+                if isinstance(skill, str) and skill in SKILLS:
+                    self.activity = f"running {skill}"
+                    if skill == "seqout-database" and isinstance(args.get("args"), list):
+                        self.progress_phase = "discovery" if "--search-only" in args["args"] else "collection"
+        except (ValueError, TypeError):
+            pass
+        try:
+            if self.on_progress:
+                self.on_progress()
+            return await self._execute(name, arguments)
+        finally:
+            self.active_progress_file = None
+            self.activity = previous
+            if self.on_progress:
+                self.on_progress()
+
+    async def _execute(self, name: str, arguments: str) -> str:
         try:
             if len(arguments) > 32_000:
                 raise ValueError("Tool arguments exceed 32000 characters")
@@ -217,7 +261,7 @@ class ToolRuntime:
     def coverage_summary(self) -> dict:
         snapshot = self.coverage.snapshot()
         discovery, enrichment = snapshot["discovery"], snapshot["enrichment"]
-        return {
+        summary = {
             "status": snapshot["status"], "coverage_scope": snapshot["coverage_scope"],
             "biological_verification": snapshot["biological_verification"],
             "discovery": {"status": discovery["status"], "hits": discovery["hits"],
@@ -230,6 +274,8 @@ class ToolRuntime:
             "active_issues": [issue for issue in snapshot["issues"] if issue["active"]][-10:],
             "coverage_file": "coverage.json",
         }
+        self.progress_coverage = summary
+        return summary
 
     async def complete_collection(self) -> dict:
         """Exhaust known queries, then collect all pending projects once per call."""
@@ -362,6 +408,9 @@ class ToolRuntime:
         env.update(HOME=str(home), TMPDIR=str(call_dir), PYTHONPATH=str(self.skills_root),
                    PYTHON_DOTENV_DISABLED="1", PYTHONUNBUFFERED="1", PYTHONDONTWRITEBYTECODE="1",
                    OPENBLAS_NUM_THREADS="1", OMP_NUM_THREADS="1")
+        if skill == "seqout-database" and "--help" not in args:
+            self.active_progress_file = call_dir / "progress.json"
+            env["SUCHER_PROGRESS_FILE"] = str(self.active_progress_file)
         env["PATH"] = str(Path(sys.executable).parent) + os.pathsep + env.get("PATH", os.defpath)
         if skill == "riboseq-rdp-database" and not shutil.which("RDP-Tools", path=env["PATH"]):
             raise RuntimeError("RDP-Tools is not installed on PATH; install RiboSeq-DP-Tools in a separate environment and expose its executable")

@@ -258,7 +258,7 @@ class SucherCliTests(unittest.TestCase):
         sucher.return_value.partial_reason = None
         result = CliRunner().invoke(main, ["--prompt", "User request"])
         self.assertEqual(result.exit_code, 0, result.output)
-        sucher.assert_called_once_with(config.return_value)
+        sucher.assert_called_once_with(config.return_value, progress=True, progress_interval=30.0)
         sucher.return_value.run.assert_awaited_once_with("User request")
         self.assertEqual(result.stdout, "Completed response\n")
 

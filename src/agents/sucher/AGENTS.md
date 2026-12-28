@@ -91,6 +91,15 @@ claiming search is unavailable without attempting it.
   Follow their documented pagination, record totals/cursors and limitations, and
   never infer global repository coverage from an observed SeqOut query. See the
   installed skills' COVERAGE_AUDIT.md for current collection limitations.
+- For discovery, distinguish the full collected inventory from the selected report.
+  Do not silently stop at a convenient number of rows: eleven columns is a schema,
+  not an eleven-dataset limit. Explain selection criteria and unresolved candidates;
+  never claim every unreported accession was excluded without a recorded review.
+  A shared study containing both assays does not establish matched biological samples.
+  For matched Ribo-seq/RNA-seq requests, require source-backed sample/library mappings;
+  separate unmatched or uncertain resources from eligible matches. OTHER alone is not
+  evidence of ribosome profiling. Do not mix a study's metadata with another BioProject:
+  resolve aliases using the originating record's own identifiers before joining them.
 - Cross-check material identifiers, sample matches and publication linkage against
   originating archives and primary sources. SeqOut enriched annotations are leads.
   Publication linkage must explicitly identify the dataset, not just the topic.

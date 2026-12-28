@@ -48,6 +48,11 @@ def summary(records):
     return content({"result": {"uids": list(records), **records}})
 
 
+def search_page(uids, *, count, offset):
+    return content({"esearchresult": {"count": str(count), "idlist": uids,
+                                      "retstart": str(offset), "retmax": str(len(uids))}})
+
+
 class VerificationSourcesTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
@@ -72,8 +77,9 @@ class VerificationSourcesTests(unittest.IsolatedAsyncioTestCase):
         result = await adapter.fetch(" gse12 ")
         self.assertIsInstance(result, SourceDocument)
         self.assertEqual(result.accession, "GSE12")
-        self.assertTrue(result.identity_confirmed)
-        self.assertFalse(result.partial)
+        self.assertFalse(result.identity_confirmed)
+        self.assertTrue(result.partial)
+        self.assertEqual(result.record_accessions, ("GSE12",))
         self.assertEqual(result.evidence_file, "web_fetch_2.json")
         self.assertNotIn("GDS99", result.text)
         self.assertLess(len(result.text), 20_000)
@@ -88,11 +94,99 @@ class VerificationSourcesTests(unittest.IsolatedAsyncioTestCase):
             [search("1", "2"), summary({"1": {"accession": "GSE12"}, "2": {"accession": "GSE12"}})],
             [search("1", "2"), summary({"1": {"accession": "GSE12"}})],
             [content({"esearchresult": {"count": "2", "idlist": ["1"]}})],
-                        [search("1"), content({"result": {"uids": [["1"]]}})],
+            [search("1"), content({"result": {"uids": [["1"]]}})],
         ]
         for responses in cases:
             with self.subTest(responses=responses), self.assertRaises(RuntimeError):
                 await self.adapter(*responses).fetch("GSE12")
+
+    async def test_geo_more_than_100_hits_are_fully_paginated(self):
+        ids = [str(uid) for uid in range(1, 206)]
+        pages = [ids[offset:offset + 100] for offset in range(0, len(ids), 100)]
+        for exact_uid in ("1", "205"):
+            with self.subTest(exact_uid=exact_uid):
+                searches = [search_page(page, count=len(ids), offset=offset * 100)
+                            for offset, page in enumerate(pages)]
+                summaries = [summary({uid: {"uid": uid,
+                                           "accession": "GSE12" if uid == exact_uid else f"GDS{uid}",
+                                           "title": "related GSE12", "bioproject": "PRJNA999"}
+                                      for uid in page}) for page in pages]
+                adapter = self.adapter(*searches, *summaries, wrapper=True)
+                result = await adapter.fetch("GSE12")
+                self.assertTrue(result.identity_confirmed)
+                self.assertFalse(result.partial)
+                self.assertEqual(result.record_accessions, ("GSE12",))
+                self.assertEqual(result.evidence_file, "web_fetch_4.json" if exact_uid == "1" else "web_fetch_6.json")
+                self.assertEqual(adapter.lookups, 6)
+                self.assertEqual([call["params"]["retstart"] for call in self.runtime.calls[:3]],
+                                 ["0", "100", "200"])
+                self.assertTrue(all(call["params"]["retmax"] == "100" and
+                                    call["params"]["term"] == "GSE12[ACCN]"
+                                    for call in self.runtime.calls[:3]))
+                self.assertEqual([call["params"]["id"].split(",") for call in self.runtime.calls[3:]], pages)
+                self.assertTrue(all(abs(delay - 0.35) < 1e-9 for delay in self.delays))
+
+    async def test_geo_rejects_invalid_search_pages(self):
+        ids = [str(uid) for uid in range(1, 101)]
+        first = search_page(ids, count=101, offset=0)
+        valid = {"count": "101", "idlist": ["101"], "retstart": "100", "retmax": "1"}
+        invalid = [
+            {"count": "102"}, {"count": "100"}, {"count": True}, {"count": 101.5},
+            {"count": "-1"}, {"count": None}, {"retstart": "0"}, {"retstart": "99"},
+            {"retstart": None}, {"retmax": "2"}, {"retmax": False},
+            {"idlist": []}, {"idlist": ["101", "102"]}, {"idlist": ["1"]},
+            {"idlist": [101]}, {"idlist": [["101"]]}, {"idlist": ["bad"]},
+        ]
+        for override in invalid:
+            with self.subTest(override=override), self.assertRaises(RuntimeError):
+                await self.adapter(first, content({"esearchresult": {**valid, **override}})).fetch("GSE12")
+        for response in (
+            search("1", "1"),
+            search_page(ids[:-1] + ["1"], count=101, offset=0),
+            content({"esearchresult": []}),
+            content({"esearchresult": {"count": "1.0", "idlist": ["1"]}}),
+        ):
+            with self.subTest(response=response), self.assertRaises(RuntimeError):
+                await self.adapter(response).fetch("GSE12")
+
+    async def test_geo_rejects_bad_later_summaries_even_after_exact_match(self):
+        ids = [str(uid) for uid in range(1, 101)]
+        responses = [search_page(ids, count=101, offset=0),
+                     search_page(["101"], count=101, offset=100),
+                     summary({uid: {"accession": "GSE12" if uid == "1" else f"GDS{uid}"}
+                              for uid in ids})]
+        for final in (
+            summary({"101": {"accession": "GSE12"}}),
+            summary({}),
+            summary({"100": {"accession": "GDS100"}}),
+            summary({"101": {"accession": "GDS101", "uid": "100"}}),
+            summary({"101": {}}),
+            summary({"101": None}),
+            content({"result": {"uids": ["101", "101"], "101": {"accession": "GDS101"}}}),
+            content({"result": {"uids": ["101"], "101": {"accession": "GDS101"},
+                                "102": {"accession": "GSE12"}}}),
+        ):
+            with self.subTest(final=final), self.assertRaises(RuntimeError):
+                await self.adapter(*responses, final).fetch("GSE12")
+
+    async def test_geo_partial_later_pages_and_request_safeguards(self):
+        ids = [str(uid) for uid in range(1, 101)]
+        searches = [search_page(ids, count=101, offset=0), search_page(["101"], count=101, offset=100)]
+        first_summary = summary({uid: {"accession": "GSE12" if uid == "1" else f"GDS{uid}"} for uid in ids})
+        cases = [
+            [searches[0], content("incomplete", partial=True)],
+            [*searches, first_summary, content("incomplete", content_truncated=True)],
+            [*searches, first_summary, content("incomplete", status=206)],
+        ]
+        for responses in cases:
+            with self.subTest(responses=responses):
+                result = await self.adapter(*responses, wrapper=True).fetch("GSE12")
+                self.assertTrue(result.partial)
+                self.assertFalse(result.identity_confirmed)
+                self.assertEqual(result.record_accessions, ())
+        for flags in ({"url": "https://evil.test/search"}, {"status": 500}):
+            with self.subTest(flags=flags), self.assertRaises(RuntimeError):
+                await self.adapter(searches[0], searches[1] | flags).fetch("GSE12")
 
     async def test_ena_primary_secondary_and_namespaces(self):
         for accession in ("SRP1", "ERP1", "DRP1", "PRJNA1", "PRJEB1", "PRJDB1"):
@@ -103,9 +197,27 @@ class VerificationSourcesTests(unittest.IsolatedAsyncioTestCase):
             result = await self.adapter(content(xml)).fetch(accession)
             self.assertTrue(result.identity_confirmed)
             self.assertNotIn("SRP999", result.text)
+            self.assertEqual(result.record_accessions, (accession,))
             self.assertEqual(self.runtime.calls[0]["url"], f"https://www.ebi.ac.uk/ena/browser/api/xml/{accession}")
         result = await self.adapter(content('<PROJECT><IDENTIFIERS><PRIMARY_ID>PRJNA2</PRIMARY_ID></IDENTIFIERS></PROJECT>')).fetch("PRJNA2")
         self.assertTrue(result.identity_confirmed)
+
+    async def test_ena_aliases_only_from_own_primary_and_secondary_identifiers(self):
+        xml = '''<STUDY_SET xmlns="urn:test"><STUDY><IDENTIFIERS>
+            <PRIMARY_ID>SRP1</PRIMARY_ID><SECONDARY_ID> PRJNA2 </SECONDARY_ID>
+            <SECONDARY_ID>PRJNA2</SECONDARY_ID><SUBMITTER_ID>ERP3</SUBMITTER_ID>
+            <EXTERNAL_ID>PRJNA4</EXTERNAL_ID><SECONDARY_ID>SRS5</SECONDARY_ID>
+            </IDENTIFIERS><DESCRIPTOR><STUDY_TITLE>Related PRJNA6</STUDY_TITLE></DESCRIPTOR>
+            <STUDY_LINKS><STUDY_LINK><XREF_LINK><DB>BioProject</DB><ID>PRJNA7</ID>
+            </XREF_LINK></STUDY_LINK></STUDY_LINKS>
+            <SAMPLE><IDENTIFIERS><PRIMARY_ID>PRJNA8</PRIMARY_ID></IDENTIFIERS></SAMPLE>
+            </STUDY><STUDY><IDENTIFIERS><PRIMARY_ID>SRP9</PRIMARY_ID>
+            <SECONDARY_ID>PRJNA10</SECONDARY_ID></IDENTIFIERS></STUDY></STUDY_SET>'''
+        for accession in ("SRP1", "PRJNA2"):
+            with self.subTest(accession=accession):
+                result = await self.adapter(content(xml)).fetch(accession)
+                self.assertTrue(result.identity_confirmed)
+                self.assertEqual(result.record_accessions, ("SRP1", "PRJNA2"))
 
     async def test_ena_rejects_samples_mentions_duplicates_and_entities(self):
         for xml in (
@@ -119,16 +231,26 @@ class VerificationSourcesTests(unittest.IsolatedAsyncioTestCase):
                 await self.adapter(content(xml)).fetch("SRP1")
 
     async def test_biostudies_root_identity_only(self):
-        for accession in ("E-MTAB-1", "E-GEOD-2", "E-MEXP-3"):
-            result = await self.adapter(content({"acc": accession, "section": {"title": "Study"}})).fetch(accession)
-            self.assertTrue(result.identity_confirmed)
-            self.assertIn("/biostudies/api/v1/studies/", result.url)
-        for record in ({"acc": "E-MTAB-11"}, {"section": {"acc": "E-MTAB-1"}},
+        for accession in ("E-MTAB-1", "E-GEOD-2", "E-MEXP-3", "S-BSST4"):
+            for fields in ({"accno": accession}, {"acc": accession}, {"accession": accession},
+                           dict.fromkeys(("accno", "acc", "accession"), accession)):
+                with self.subTest(accession=accession, fields=fields):
+                    record = {**fields, "section": {"accno": "E-MTAB-999", "title": "Study"},
+                              "links": [{"accno": "PRJNA999"}]}
+                    result = await self.adapter(content(record)).fetch(accession)
+                    self.assertTrue(result.identity_confirmed)
+                    self.assertEqual(result.record_accessions, (accession,))
+                    self.assertIn("/biostudies/api/v1/studies/", result.url)
+        for record in ({"acc": "E-MTAB-11"}, {"section": {"accno": "E-MTAB-1"}},
                        {"acc": "E-MTAB-1", "accession": "E-MTAB-2"}):
             with self.subTest(record=record), self.assertRaises(RuntimeError):
                 await self.adapter(content(record)).fetch("E-MTAB-1")
-        result = await self.adapter(content({"accession": "E-MTAB-1"})).fetch("E-MTAB-1")
-        self.assertTrue(result.identity_confirmed)
+        for field in ("accno", "acc", "accession"):
+            for bad in ("E-MTAB-2", None, "", ["E-MTAB-1"], {"accno": "E-MTAB-1"}):
+                record = dict.fromkeys(("accno", "acc", "accession"), "E-MTAB-1")
+                record[field] = bad
+                with self.subTest(field=field, bad=bad), self.assertRaises(RuntimeError):
+                    await self.adapter(content(record)).fetch("E-MTAB-1")
 
     async def test_ngdc_browse_families_exact_rows_and_small_text(self):
         for accession, path in (("CRA1", "gsa"), ("HRA1", "gsa-human"), ("PRJCA1", "bioproject")):
@@ -141,6 +263,7 @@ class VerificationSourcesTests(unittest.IsolatedAsyncioTestCase):
         result = await self.adapter(content('<h1>CRA1</h1><table><tr><th>Accession</th><td>CRA1</td></tr>'
                                             '<tr><th>BioProject accession</th><td>PRJCA2</td></tr></table>')).fetch("CRA1")
         self.assertTrue(result.identity_confirmed)
+        self.assertEqual(result.record_accessions, ())
         result = await self.adapter(content('<h1>PRJCA1</h1><dl><dt>Project accession</dt><dd>PRJCA1</dd></dl>')).fetch("PRJCA1")
         self.assertTrue(result.identity_confirmed)
 
@@ -168,6 +291,7 @@ class VerificationSourcesTests(unittest.IsolatedAsyncioTestCase):
     async def test_ngdc_mentions_are_not_identity_and_gates_not_bypassed(self):
         result = await self.adapter(content('<p>Related study CRA1. ' + 'x' * 30_000 + '</p>')).fetch("CRA1")
         self.assertFalse(result.identity_confirmed)
+        self.assertTrue(result.partial)
         self.assertLess(len(result.text), 20_000)
         for html in ('<tr><th>Accession</th><td>CRA10</td></tr>',
                      '<p>CAPTCHA</p>', '<p>Record not found</p>', '<p>Sign in to access</p>', ''):
@@ -186,6 +310,33 @@ class VerificationSourcesTests(unittest.IsolatedAsyncioTestCase):
         result = await self.adapter(search("1"), summary({"1": {"accession": "GSE1"}}) | {"partial": True}).fetch("GSE1")
         self.assertTrue(result.partial)
         self.assertFalse(result.identity_confirmed)
+
+    async def test_model_excerpt_clipping_is_partial_for_all_sources(self):
+        for accession, body, aliases in (
+            ("SRP1", '<STUDY><IDENTIFIERS><PRIMARY_ID>SRP1</PRIMARY_ID>'
+             '<SECONDARY_ID>PRJNA2</SECONDARY_ID></IDENTIFIERS><TITLE>' + 'x' * 20_000 + '</TITLE></STUDY>',
+             ("SRP1", "PRJNA2")),
+            ("E-MTAB-1", {"accno": "E-MTAB-1", "section": {"description": "x" * 20_000}}, ("E-MTAB-1",)),
+            ("CRA1", '<h1>CRA1</h1><table><tr><th>Accession</th><td>CRA1</td></tr></table><p>' + 'x' * 20_000 + '</p>', ()),
+        ):
+            with self.subTest(accession=accession):
+                result = await self.adapter(content(body)).fetch(accession)
+                self.assertEqual(len(result.text), 19_500)
+                self.assertTrue(result.partial)
+                self.assertFalse(result.identity_confirmed)
+                self.assertEqual(result.record_accessions, aliases)
+
+    def test_excerpt_boundary_and_source_document_positional_compatibility(self):
+        document = SourceDocument("SRP1", "https://www.ebi.ac.uk", "evidence.json", "text", True, False)
+        self.assertEqual(document.record_accessions, ())
+        for length in (19_499, 19_500, 19_501):
+            with self.subTest(length=length):
+                result = VerificationSources._document("SRP1", {"url": document.url, "partial": False},
+                                                       document.evidence_file, "x" * length, True, ("SRP1",))
+                self.assertEqual(len(result.text), min(length, 19_500))
+                self.assertEqual(result.partial, length > 19_500)
+                self.assertEqual(result.identity_confirmed, length <= 19_500)
+                self.assertEqual(result.record_accessions, ("SRP1",))
 
     async def test_preview_truncation_is_not_source_truncation(self):
         result = await self.adapter(content({"acc": "E-MTAB-1"}, truncated=True,

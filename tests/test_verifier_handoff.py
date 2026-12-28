@@ -11,6 +11,9 @@ from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
+import httpx
+from openai import APIStatusError
+
 from click.testing import CliRunner
 
 from agents.sucher.coverage import CoverageLedger
@@ -277,6 +280,26 @@ class VerifierHandoffTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(status["status"], "partial")
         self.assertIn("Collection coverage is partial", self.agent.partial_reason)
 
+    async def test_provider_429_returns_warning_report_without_mass_failing_inventory(self):
+        ids = ("GSE1", "GSE2", "GSE3")
+        self.seed(ids, complete=ids)
+        self.verifier_create.side_effect = APIStatusError(
+            "OpenCode usage limit reached", response=httpx.Response(
+                429, request=httpx.Request("POST", "https://opencode.invalid/v1")), body=None,
+        )
+        result = await self.agent.run(PROMPT)
+        self.assertTrue(result.startswith("# Workflow review"))
+        self.assertIn("verification: **interrupted**", result)
+        self.assertIn("429", result)
+        self.assertTrue(result.endswith(REPORT))
+        self.assertEqual(self.read("extraction-report.md"), REPORT)
+        self.assertEqual(self.fetches, ["GSE1"])
+        summary = self.status()["source_verification"]
+        self.assertEqual((summary["failed"], summary["pending"]), (1, 2))
+        self.assertFalse(self.status()["source_verification_complete"])
+        self.assertEqual(self.status()["execution_status"], "report_returned")
+        self.assertEqual(self.status()["status"], "partial")
+
     async def test_complete_collection_can_have_failed_source_verification(self):
         self.seed()
 
@@ -284,7 +307,10 @@ class VerifierHandoffTests(unittest.IsolatedAsyncioTestCase):
             raise RuntimeError("Official source unavailable offline")
 
         self.fetch_hook = unavailable
-        self.assertEqual(await self.agent.run(PROMPT), REPORT)
+        result = await self.agent.run(PROMPT)
+        self.assertTrue(result.startswith("# Workflow review"))
+        self.assertTrue(result.endswith(REPORT))
+        self.assertIn("not a fully verified", result)
         status = self.status()
         self.assertTrue(status["collection_complete"])
         self.assertFalse(status["source_verification_complete"])
@@ -294,7 +320,8 @@ class VerifierHandoffTests(unittest.IsolatedAsyncioTestCase):
         self.verifier_create.assert_not_awaited()
         self.assertEqual(self.results()[0]["status"], "failed")
         self.assertIn("Independent source verification is failed", self.agent.partial_reason)
-        self.assertEqual(self.read("response.md"), REPORT)
+        self.assertEqual(self.read("response.md"), result)
+        self.assertEqual(self.read("extraction-report.md"), REPORT)
 
     async def assert_invalid_answer_fails_handoff(self, mutate, error):
         self.seed()
@@ -305,7 +332,9 @@ class VerifierHandoffTests(unittest.IsolatedAsyncioTestCase):
             return answer
 
         self.answer_hook = invalid
-        self.assertEqual(await self.agent.run(PROMPT), REPORT)
+        result = await self.agent.run(PROMPT)
+        self.assertTrue(result.startswith("# Workflow review"))
+        self.assertTrue(result.endswith(REPORT))
         self.assertEqual(self.results()[0]["status"], "failed")
         self.assertIn(error, self.results()[0]["error"])
         self.assertTrue(self.status()["collection_complete"])
@@ -348,7 +377,9 @@ class VerifierHandoffTests(unittest.IsolatedAsyncioTestCase):
         with patch("main.get_config_llm", return_value=self.config), patch("main.Sucher", return_value=self.agent):
             result = CliRunner().invoke(main, ["--prompt", PROMPT])
         self.assertEqual(result.exit_code, 0, result.output)
-        self.assertEqual(result.stdout, REPORT + "\n")
+        self.assertTrue(result.stdout.startswith("# Workflow review"))
+        self.assertTrue(result.stdout.endswith(REPORT + "\n"))
+        self.assertIn("report-claim verified accession outcomes: 0", result.stdout)
         self.assertIn("Warning: Partial report", result.stderr)
         self.assertIn("Independent source verification is partial", result.stderr)
         self.assertIn("verification/report.md", result.stderr)
@@ -359,7 +390,7 @@ class VerifierHandoffTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("not been edited", self.read("verification/report.md"))
         self.assertEqual(self.read("project_GSE1.jsonl"), original)
         self.assertEqual(self.read("extraction-report.md"), REPORT)
-        self.assertEqual(self.read("response.md"), REPORT)
+        self.assertEqual(self.read("response.md") + "\n", result.stdout)
 
     async def test_timeout_during_source_fetch_checkpoints_unchecked_without_final_response(self):
         self.seed()

@@ -4,6 +4,7 @@ from argparse import Namespace
 from pathlib import Path
 import sys
 import unittest
+from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
@@ -127,6 +128,39 @@ class SeqOutTests(unittest.TestCase):
         self.assertEqual(summary["status"], "limited")
         self.assertTrue(summary["search_only"])
         self.assertEqual(len(client.calls), 1)
+
+    def test_live_progress_sidecar_deduplicates_hits_without_changing_export(self):
+        args = Namespace(query="yeast", accession=None, db=None, filter=[], max_pages=None,
+                         search_page_size=1, search_only=False, metadata_page_size=1)
+        project = {"type": "project", "accession": "GSE1", "sections": {
+            "project": {"status": "ok", "pages": [{"data": {}}]},
+            "cross_references": {"status": "ok", "pages": [{"data": {"xref": []}}]},
+        }}
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "progress.json"
+            client = FakeClient(hit("GSE1", {"rank": 1, "accession": "GSE1"}), hit("GSE1", None))
+            output = io.StringIO()
+            with patch.dict(seqout.os.environ, {"SUCHER_PROGRESS_FILE": str(path)}), patch.object(
+                seqout, "project_record", return_value=project,
+            ):
+                self.assertEqual(seqout.export(client, args, output), 0)
+            self.assertEqual(json.loads(path.read_text()), {
+                "search_pages": 2, "search_hits": 1, "projects_written": 1,
+            })
+            self.assertFalse(path.with_suffix(".tmp").exists())
+            rows = [json.loads(line) for line in output.getvalue().splitlines()]
+            self.assertEqual([row["type"] for row in rows], ["search_page", "search_page", "project", "summary"])
+            self.assertEqual(rows[-1]["status"], "complete")
+
+    def test_progress_write_failure_does_not_interrupt_collection(self):
+        args = Namespace(query="yeast", accession=None, db=None, filter=[], max_pages=None,
+                         search_page_size=1, search_only=True, metadata_page_size=1)
+        with TemporaryDirectory() as directory:
+            missing_parent = Path(directory) / "missing" / "progress.json"
+            with patch.dict(seqout.os.environ, {"SUCHER_PROGRESS_FILE": str(missing_parent)}):
+                output = io.StringIO()
+                self.assertEqual(seqout.export(FakeClient(hit("GSE1", None)), args, output), 0)
+            self.assertEqual(json.loads(output.getvalue().splitlines()[-1])["status"], "complete")
 
 
 if __name__ == "__main__":

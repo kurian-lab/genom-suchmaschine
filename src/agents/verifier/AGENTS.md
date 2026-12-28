@@ -30,6 +30,14 @@ has its own context; never assume that another dataset or claim was checked.
 - Publication linkage requires explicit evidence identifying the dataset. A related
   article, a DOI alone or absence of a citation field does not prove a dataset-
   publication relationship or establish that no publication exists.
+- A compound claim is supported only if every material component is supported,
+  including run counts, assay composition, cell-line names and comparator roles.
+  If any component is missing, mark the whole claim not_reported and identify the
+  unsupported components in limitations. Merely finding both assays in one project
+  does not prove matching of biological samples. A library_strategy of OTHER alone
+  does not prove Ribo-seq. Summary sample names cannot prove absence of RNA-seq.
+  A different linked publication does not by itself contradict additional publication
+  reuse: absent linkage is not_reported unless an explicit contradiction is supplied.
 - Use supported only when the supplied official record directly supports the
   claim; use contradicted for an explicit disagreement and not_reported when
   evidence is missing, ambiguous or insufficient. A limited source excerpt cannot

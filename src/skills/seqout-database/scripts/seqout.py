@@ -3,6 +3,7 @@
 
 import argparse
 import json
+import os
 import re
 import sys
 import time
@@ -256,8 +257,31 @@ def search_filter(value):
 
 
 def export(client, args, output):
+    progress_file = os.environ.get("SUCHER_PROGRESS_FILE")
+    progress = {"search_pages": 0, "search_hits": 0, "projects_written": 0}
+    progress_hits = set()
+
     def emit(record):
         print(json.dumps(record, ensure_ascii=False), file=output, flush=True)
+        if not progress_file:
+            return
+        if record["type"] == "search_page":
+            progress["search_pages"] += 1
+            for row in record["data"]["results"]:
+                accession = row.get("accession")
+                if isinstance(accession, str) and PROJECT.fullmatch(accession):
+                    progress_hits.add(accession)
+            progress["search_hits"] = len(progress_hits)
+        elif record["type"] == "project":
+            progress["projects_written"] += 1
+        # A tiny, atomic telemetry sidecar; never a collection/completeness ledger.
+        try:
+            path = Path(progress_file)
+            temporary = path.with_suffix(".tmp")
+            temporary.write_text(json.dumps(progress), encoding="utf-8")
+            temporary.replace(path)
+        except OSError:
+            pass  # Terminal telemetry must not interrupt evidence collection.
 
     hits = dict.fromkeys(args.accession or [])
     failures = []

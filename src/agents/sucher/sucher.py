@@ -6,7 +6,9 @@ from typing import Any
 
 from openai import OpenAIError
 
+from agents.progress import ProgressReporter
 from agents.sucher.tools import TOOLS, ToolRuntime
+from agents.verifier.reporting import reviewed_report
 from agents.verifier.verifier import Verifier
 from config import OpenCodeConfig, get_verifier_config
 
@@ -15,7 +17,8 @@ class Sucher:
     """Run Sucher with repository skills and public-web research tools."""
 
     def __init__(self, config_model: OpenCodeConfig, *, runtime: ToolRuntime | None = None,
-                 timeout: float | None = None) -> None:
+                 timeout: float | None = None, progress: bool = False,
+                 progress_interval: float = 30.0) -> None:
         if timeout is not None and timeout <= 0:
             raise ValueError("Agent timeout must be positive when supplied")
         self.config_model = config_model
@@ -28,8 +31,42 @@ class Sucher:
         self.execution_status = "not_started"
         self.verification: dict = {"status": "not_started", "all_verified": False}
         self._verification_coverage: dict | None = None
+        self.activity = "starting research"
+        self.progress = ProgressReporter(self.progress_snapshot, enabled=progress,
+                                         interval=progress_interval)
+
+    def progress_snapshot(self) -> dict:
+        coverage = self.runtime.progress_coverage
+        enrichment = coverage.get("enrichment", {}) if coverage.get("status") != "untracked" else {}
+        phase = self.execution_status
+        if phase == "running":
+            phase = self.runtime.progress_phase
+        return {
+            "phase": phase, "activity": self.runtime.activity or self.activity,
+            "scope": coverage.get("coverage_scope", "observed_seqout_queries"),
+            "discovered": enrichment.get("discovered"),
+            "catalogued": enrichment.get("completed"),
+            "pending": enrichment.get("pending"), "failed": enrichment.get("failed"),
+            "discovery_complete": coverage.get("discovery", {}).get("status") == "complete",
+            "verification": self.verification if self.verification["status"] != "not_started" else {},
+            "active_export": self.runtime.export_progress(),
+        }
 
     async def run(self, prompt: str) -> str:
+        self.execution_status = "running"
+        self.verification = {"status": "not_started", "all_verified": False}
+        self.runtime.progress_phase = "research"
+        self.activity = "starting research"
+        self.runtime.coverage_summary()
+        previous = self.runtime.on_progress
+        self.runtime.on_progress = self.progress.report
+        try:
+            async with self.progress:
+                return await self._run_with_status(prompt)
+        finally:
+            self.runtime.on_progress = previous
+
+    async def _run_with_status(self, prompt: str) -> str:
         self.partial_reason = None
         self.tool_calls = 0
         self.research_steps = 0
@@ -75,6 +112,7 @@ class Sucher:
             "research_steps": self.research_steps,
             "response_file": "response.md" if response_written else None,
         }, indent=2))
+        self.progress.report()
 
     def _verification_update(self, summary: dict) -> None:
         self.verification = summary
@@ -84,6 +122,7 @@ class Sucher:
         self.runtime._save("extraction-report.md", content)
         self._verification_coverage = self.runtime.coverage_summary()
         self.execution_status = "verifying"
+        self.activity = "checking official sources and report claims"
         self._save_status()
         verifier = Verifier(get_verifier_config(self.config_model), self.runtime,
                             on_update=self._verification_update)
@@ -92,7 +131,8 @@ class Sucher:
             self.partial_reason = (
                 f"Independent source verification is {self.verification['status']}; "
                 f"{self.verification['verified']}/{self.verification['total']} datasets verified. "
-                "Review verification/report.md and verification/results.jsonl for unsupported claims and corrections."
+                f"Review {self.verification.get('report_file', 'verification/report.md')} and "
+                f"{self.verification.get('results_file', 'verification/results.jsonl')} for unsupported claims and corrections."
             )
         return self._save_response(content)
 
@@ -105,7 +145,9 @@ class Sucher:
                 "A returned report does not mean exhaustive coverage; inspect coverage.json."
             )
             self.partial_reason = "; ".join(filter(None, (self.partial_reason, collection_reason)))
+        content = reviewed_report(content, coverage, self.verification)
         self.execution_status = "report_returned"
+        self.activity = "report saved" if not self.partial_reason else "partial report saved; review warnings"
         self.runtime._save("response.md", content)
         self._save_status(response_written=True)
         return content
@@ -145,6 +187,7 @@ class Sucher:
         ]
         async with self.config_model.async_client() as client:
             while True:
+                self.activity = "waiting for model: research/report planning"
                 response = await client.chat.completions.create(
                     model=self.config_model.model, messages=messages,
                     tools=TOOLS, tool_choice="auto",

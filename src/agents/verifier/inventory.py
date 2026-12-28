@@ -7,7 +7,7 @@ from pathlib import Path
 
 # Study/project identifiers, deliberately not sample, run, DOI or PubMed IDs.
 _ACCESSION = re.compile(
-    r"(?<![A-Z0-9_])(?:GSE\d+|GDS\d+|OMIX\d+|[SED]RP\d+|PRJ[A-Z]+\d+|[CH]RA\d+|E-[A-Z]+-\d+)"
+    r"(?<![A-Z0-9_])(?:GSE\d+|GDS\d+|OMIX\d+|[SED]RP\d+|PRJ[A-Z]+\d+|[CH]RA\d+|E-[A-Z]+-\d+|S-BSST\d+)"
     r"(?![A-Z0-9_])", re.IGNORECASE,
 )
 _LIST_FIELDS = (
@@ -22,6 +22,7 @@ class VerificationTarget:
     evidence_files: list[str] = field(default_factory=list)
     report_claims: list[dict[str, str]] = field(default_factory=list)
     report_parse_issues: list[str] = field(default_factory=list)
+    report_accessions: list[str] = field(default_factory=list)
 
 
 def _ids(text: str) -> set[str]:
@@ -212,6 +213,33 @@ def _explicit_report_statement(statement: str) -> bool:
     return False
 
 
+def selection_audit(targets: list[VerificationTarget], task: str,
+                    outcomes: list[dict]) -> list[dict]:
+    """Account for every known accession without inventing exclusion decisions."""
+    results = {result["accession"]: result for result in outcomes}
+    audit = []
+    for target in targets:
+        reported = bool(target.report_accessions or target.report_claims)
+        result = results.get(target.accession, {})
+        audit.append({
+            "accession": target.accession,
+            "task": task,
+            "report_selection": "reported" if reported else "not_reported",
+            "selection_reason": (
+                "Present in the extraction report; inclusion is not independent confirmation of eligibility."
+                if reported else
+                "No per-accession exclusion decision recorded; omission from the report does not establish ineligibility."
+            ),
+            "task_eligibility": "not_assessed",
+            "source_verification": result.get("status", "pending"),
+            "verification_scope": result.get("verification_scope", "not_checked"),
+            "report_claims_verified": result.get("report_claims_verified", False),
+            "co_reported_accessions": target.report_accessions,
+            "evidence_files": target.evidence_files,
+        })
+    return audit
+
+
 def collect_targets(workspace: Path, draft: str) -> list[VerificationTarget]:
     """Return every recorded/reported study, sorted and deduplicated by accession.
 
@@ -281,6 +309,7 @@ def collect_targets(workspace: Path, draft: str) -> list[VerificationTarget]:
     for accessions, claims, issues in rows:
         add(accessions)
         for accession in accessions:
+            targets[accession].report_accessions = sorted(set(targets[accession].report_accessions) | accessions)
             targets[accession].report_claims.append(dict(claims))
             targets[accession].report_parse_issues.extend(issues)
     for line in outside:
@@ -288,6 +317,9 @@ def collect_targets(workspace: Path, draft: str) -> list[VerificationTarget]:
         if not accessions or (found_table and not _explicit_report_statement(line)):
             continue
         add(accessions)
+        for accession in accessions:
+            # Plaintext identifier lists do not assert that every ID is an alias.
+            targets[accession].report_accessions = sorted(set(targets[accession].report_accessions) | {accession})
         if not _identity_only(line):
             for accession in accessions:
                 targets[accession].report_claims.append({"Unstructured report statement": line.strip()})

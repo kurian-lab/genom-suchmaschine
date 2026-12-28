@@ -24,8 +24,11 @@ from config import get_config_llm
               help="Optional per-skill deadline in seconds; no deadline by default.")
 @click.option("--timeout", type=click.FloatRange(min=0, min_open=True), default=None,
               help="Optional whole-run deadline in seconds; no deadline by default.")
+@click.option("--progress-interval", type=click.FloatRange(min=0, min_open=True), default=30.0,
+              show_default=True, help="Seconds between terminal progress updates (stderr).")
+@click.option("--quiet-progress", is_flag=True, help="Hide periodic progress messages.")
 def main(prompt: str, allow_partial_search: bool, skill_timeout: float | None,
-         timeout: float | None) -> None:
+         timeout: float | None, progress_interval: float, quiet_progress: bool) -> None:
     try:
         path = Path(prompt)
         if path.is_file():
@@ -38,7 +41,7 @@ def main(prompt: str, allow_partial_search: bool, skill_timeout: float | None,
         
         click.echo(f"Using: {config_model.model}", err=True)
         
-        options = {}
+        options = {"progress": not quiet_progress, "progress_interval": progress_interval}
         if allow_partial_search or skill_timeout is not None:
             options["runtime"] = ToolRuntime(allow_partial_search=allow_partial_search,
                                              skill_timeout=skill_timeout)

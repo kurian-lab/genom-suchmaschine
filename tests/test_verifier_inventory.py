@@ -52,6 +52,7 @@ class VerifierInventoryTests(unittest.TestCase):
         self.assertEqual(target.evidence_files, [])
         self.assertEqual(target.report_claims, [])
         self.assertEqual(target.report_parse_issues, [])
+        self.assertEqual(target.report_accessions, [])
         self.assertEqual(self.collect("Nothing found."), {})
         ids = (
             "gse1 srp2 erp3 drp4 prjna5 prjeb6 prjdb7 cra8 hra9 "
@@ -60,6 +61,12 @@ class VerifierInventoryTests(unittest.TestCase):
         targets = collect_targets(self.workspace, ids)
         self.assertEqual([t.accession for t in targets], sorted(ids.upper().split()))
         self.assertTrue(all(not t.report_claims and not t.evidence_files for t in targets))
+
+    def test_biostudies_report_ids_reach_verification_inventory(self):
+        targets = self.collect("| Dataset ID | Tissue |\n| --- | --- |\n| S-BSST4 | heart |")
+        self.assertEqual(set(targets), {"S-BSST4"})
+        self.assertEqual(targets["S-BSST4"].report_accessions, ["S-BSST4"])
+        self.assertEqual(targets["S-BSST4"].report_claims, [{"Tissue": "heart"}])
 
     def test_plaintext_boundaries_exclude_samples_runs_and_partial_ids(self):
         draft = "GSM123 SRR123 ERR123 DRR123 SAMN123 XGSE12 GSE12suffix GSE123_4"
@@ -145,6 +152,9 @@ class VerifierInventoryTests(unittest.TestCase):
         self.assertEqual(set(claims[0]), set(HEADERS) - {HEADERS[0], HEADERS[1]})
         self.assertEqual(targets["SRP2"].report_claims, [claims[0]])
         self.assertIsNot(targets["SRP2"].report_claims[0], claims[0])
+        self.assertEqual(targets["GSE1"].report_accessions, ["GSE1", "SRP2"])
+        self.assertEqual(targets["SRP2"].report_accessions, ["GSE1", "SRP2"])
+        self.assertNotIn("GSE999", targets["GSE1"].report_accessions)
 
     def test_markdown_without_outer_pipes_and_multiple_tables(self):
         draft = (

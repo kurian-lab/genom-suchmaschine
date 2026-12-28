@@ -36,6 +36,7 @@ class SourceDocument:
     text: str
     identity_confirmed: bool
     partial: bool = False
+    record_accessions: tuple[str, ...] = ()
 
 
 class VerificationSources:
@@ -142,9 +143,11 @@ class VerificationSources:
 
     @staticmethod
     def _document(accession: str, response: dict, evidence: str, text: str,
-                  matched: bool) -> SourceDocument:
+                  matched: bool, record_accessions: tuple[str, ...] = ()) -> SourceDocument:
+        partial = response["partial"] or len(text) > _PREVIEW
         return SourceDocument(accession, response["url"], evidence, text[:_PREVIEW],
-                              matched and not response["partial"], response["partial"])
+                              matched and not partial, partial,
+                              record_accessions if matched and not response["partial"] else ())
 
     async def fetch(self, accession: str) -> SourceDocument:
         if not isinstance(accession, str):
@@ -162,43 +165,79 @@ class VerificationSources:
             if response["partial"]:
                 return self._document(accession, response, evidence, "Partial BioStudies source; identity unconfirmed.", False)
             record = self._json(response)
-            ids = [record[key] for key in ("acc", "accession") if key in record]
+            ids = [record[key] for key in ("accno", "acc", "accession") if key in record]
             if not ids or any(value != accession for value in ids):
                 raise RuntimeError(f"BioStudies root accession does not match {accession}; check public record")
-            return self._document(accession, response, evidence, json.dumps(record, ensure_ascii=False), True)
+            return self._document(accession, response, evidence, json.dumps(record, ensure_ascii=False), True,
+                                  (accession,))
         return await self._ngdc(accession)
 
     async def _geo(self, accession: str) -> SourceDocument:
         base = f"https://{_NCBI}/entrez/eutils/"
-        search, evidence = await self._fetch(base + "esearch.fcgi", _NCBI, {
-            "db": "gds", "term": f"{accession}[ACCN]", "retmode": "json", "retmax": "100"})
-        if search["partial"]:
-            return self._document(accession, search, evidence, "Partial GEO search; identity unconfirmed.", False)
-        result = self._json(search).get("esearchresult", {})
-        ids = result.get("idlist") if isinstance(result, dict) else None
-        try:
-            count = int(result["count"])
-        except (KeyError, TypeError, ValueError):
-            raise RuntimeError("GEO search is missing its result count; retry official source") from None
-        if (not isinstance(ids, list) or not ids or len(ids) != count or len(ids) > 100
-                or any(not isinstance(uid, str) or not re.fullmatch(r"\d+", uid) for uid in ids)):
-            raise RuntimeError(f"GEO search for {accession} is empty or incomplete; check accession/public availability")
-        response, evidence = await self._fetch(base + "esummary.fcgi", _NCBI, {
-            "db": "gds", "id": ",".join(ids), "retmode": "json"})
-        if response["partial"]:
-            return self._document(accession, response, evidence, "Partial GEO summary; identity unconfirmed.", False)
-        summary = self._json(response).get("result", {})
-        uids = summary.get("uids") if isinstance(summary, dict) else None
-        if (not isinstance(uids, list) or any(not isinstance(uid, str) for uid in uids)
-                        or len(uids) != len(ids) or len(set(uids)) != len(uids) or set(uids) != set(ids)):
-            raise RuntimeError("GEO summary has missing or inconsistent UIDs; retry official source")
-        records = [summary.get(uid) for uid in uids]
-        if any(not isinstance(record, dict) for record in records):
-            raise RuntimeError("GEO summary is missing a requested record; retry official source")
-        matches = [record for record in records if record.get("accession") == accession]
+        page_size = 100
+
+        def number(value: object) -> int:
+            if not isinstance(value, (str, int)) or isinstance(value, bool) or not re.fullmatch(r"[0-9]+", str(value)):
+                raise RuntimeError("GEO search has invalid pagination metadata; retry official source")
+            return int(value)
+
+        ids: list[str] = []
+        seen: set[str] = set()
+        count = None
+        while count is None or len(ids) < count:
+            offset = len(ids)
+            search, evidence = await self._fetch(base + "esearch.fcgi", _NCBI, {
+                "db": "gds", "term": f"{accession}[ACCN]", "retmode": "json",
+                "retmax": str(page_size), "retstart": str(offset)})
+            if search["partial"]:
+                return self._document(accession, search, evidence, "Partial GEO search; identity unconfirmed.", False)
+            result = self._json(search).get("esearchresult")
+            if not isinstance(result, dict):
+                raise RuntimeError("GEO search is missing its results; retry official source")
+            page_count = number(result.get("count"))
+            if count is not None and page_count != count:
+                raise RuntimeError("GEO search result count changed between pages; retry official source")
+            count = page_count
+            expected = min(page_size, count - offset)
+            if (("retstart" in result and number(result["retstart"]) != offset)
+                    or ("retmax" in result and number(result["retmax"]) != expected)):
+                raise RuntimeError("GEO search has inconsistent pagination metadata; retry official source")
+            page_ids = result.get("idlist")
+            if (not isinstance(page_ids, list) or not page_ids or len(page_ids) != expected
+                    or any(not isinstance(uid, str) or not re.fullmatch(r"[0-9]+", uid) for uid in page_ids)):
+                raise RuntimeError(f"GEO search for {accession} is empty or incomplete; check accession/public availability")
+            if len(set(page_ids)) != len(page_ids) or seen.intersection(page_ids):
+                raise RuntimeError("GEO search has duplicate UIDs within or between pages; retry official source")
+            ids.extend(page_ids)
+            seen.update(page_ids)
+
+        # All search hits must be inspected, even after an exact match: another
+        # page could contain a second matching record or an incomplete response.
+        matches = []
+        for offset in range(0, len(ids), page_size):
+            page_ids = ids[offset:offset + page_size]
+            response, evidence = await self._fetch(base + "esummary.fcgi", _NCBI, {
+                "db": "gds", "id": ",".join(page_ids), "retmode": "json"})
+            if response["partial"]:
+                return self._document(accession, response, evidence, "Partial GEO summary; identity unconfirmed.", False)
+            summary = self._json(response).get("result", {})
+            uids = summary.get("uids") if isinstance(summary, dict) else None
+            if (not isinstance(uids, list) or any(not isinstance(uid, str) for uid in uids)
+                    or len(uids) != len(page_ids) or len(set(uids)) != len(uids) or set(uids) != set(page_ids)
+                    or set(summary) != {"uids", *page_ids}):
+                raise RuntimeError("GEO summary has missing or inconsistent UIDs; retry official source")
+            for uid in uids:
+                record = summary.get(uid)
+                if (not isinstance(record, dict) or not isinstance(record.get("accession"), str)
+                        or not record["accession"] or ("uid" in record and record["uid"] != uid)):
+                    raise RuntimeError("GEO summary is missing or has an inconsistent requested record; retry official source")
+                if record["accession"] == accession:
+                    matches.append((record, response, evidence))
         if len(matches) != 1:
             raise RuntimeError(f"GEO did not return one unique exact record for {accession}")
-        return self._document(accession, response, evidence, json.dumps(matches[0], ensure_ascii=False), True)
+        record, response, evidence = matches[0]
+        return self._document(accession, response, evidence, json.dumps(record, ensure_ascii=False), True,
+                              (accession,))
 
     async def _ena(self, accession: str) -> SourceDocument:
         response, evidence = await self._fetch(f"https://{_ENA}/ena/browser/api/xml/{accession}", _ENA)
@@ -220,10 +259,13 @@ class VerificationSources:
                        for identifier in child if local(identifier) in {"PRIMARY_ID", "SECONDARY_ID"}
                        and identifier.text]
             if accession in own_ids:
-                matches.append(record)
+                aliases = tuple(dict.fromkeys(value for value in own_ids
+                                              if re.fullmatch(r"(?:[SED]RP|PRJ(?:NA|EB|DB))[0-9]+", value)))
+                matches.append((record, aliases))
         if len(matches) != 1:
             raise RuntimeError(f"ENA did not return one unique STUDY/PROJECT identity for {accession}")
-        return self._document(accession, response, evidence, ET.tostring(matches[0], encoding="unicode"), True)
+        record, aliases = matches[0]
+        return self._document(accession, response, evidence, ET.tostring(record, encoding="unicode"), True, aliases)
 
     async def _ngdc(self, accession: str) -> SourceDocument:
         if accession.startswith("CRA"):

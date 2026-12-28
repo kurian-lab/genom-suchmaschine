@@ -287,7 +287,8 @@ class VerifierTests(unittest.IsolatedAsyncioTestCase):
         extracted = self.runtime.workspace / "response.md"
         extracted.write_text(draft, encoding="utf-8")
         summary = await self.verifier.run("Find brain datasets", draft)
-        expected = sorted({*discovered, "SRP8", "PRJNA7", "GSE99"})
+        inventory = sorted({*discovered, "SRP8", "PRJNA7", "GSE99"})
+        expected = ["GSE1", "GSE99", *[accession for accession in inventory if accession not in {"GSE1", "GSE99"}]]
         self.assertEqual(self.sources.calls, expected)
         self.assertEqual([row["accession"] for row in self.results()], expected)
         self.assert_counts(summary, total=len(expected), checked=len(expected), status="passed")
@@ -297,7 +298,7 @@ class VerifierTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(summary["model_calls"], len(expected))
         manifest = json.loads(self.artifact("targets.json").read_text())
         self.assertEqual(manifest["task"], "Find brain datasets")
-        self.assertEqual([target["accession"] for target in manifest["targets"]], expected)
+        self.assertEqual([target["accession"] for target in manifest["targets"]], inventory)
         for row in self.results():
             evidence = self.runtime.workspace / row["source_evidence_file"]
             self.assertTrue(evidence.is_file())

@@ -43,6 +43,40 @@ search the web, fetch official source records/APIs, and parse cached evidence.
 The OpenCode model must support OpenAI-compatible function/tool calling. The
 agent sends tool results back to the model until it can produce a final answer.
 
+### Terminal progress
+
+The CLI prints important phase changes and a heartbeat every 30 seconds to stderr,
+including elapsed time, the active operation, last-confirmed discovered/catalogued
+accessions, pending work and failures. Verification has separate total, attempted,
+verified, failed and pending counts. Model waits and long-running skills continue
+to produce heartbeat messages; individual records/tool calls are not printed.
+stdout remains the final report, so redirecting it does not mix in progress logs.
+
+```sh
+uv run gsm --prompt "Find human ribosome profiling datasets" --progress-interval 15
+uv run gsm --prompt "Find human ribosome profiling datasets" --quiet-progress
+```
+
+Cataloguing counts come from the observed SeqOut coverage ledger, not proof of
+all-archive discovery or independent verification. Untracked counts display as
+unknown. During a long SeqOut skill invocation, a small telemetry sidecar also
+reports live search pages, unique search hits and project records written. These
+active-export counts are **not yet committed to the ledger**, are not added to
+its totals (which could double-count IDs), and do not certify complete metadata.
+Heartbeat polling reads cached counters and the tiny sidecar, not entire exports.
+
+Once enough progress has been observed, estimates use the current phase's
+processing rate. Cataloguing ETA applies to the **known backlog** and is provisional
+while discovery is incomplete; verification ETA applies only to verification.
+Until then, the estimate says estimating/unavailable. No whole-workflow finish time
+is promised while future searches, source failures and report work are unknown.
+
+The standalone `python -m agents.verifier` command supports the same
+`--progress-interval` and `--quiet-progress` options. Python callers can opt in with
+`Sucher(config_model, progress=True, progress_interval=30)`. Existing running
+processes must finish or be restarted to load this instrumentation; their results
+are not modified just to display progress.
+
 ### Research skills
 
 - `ena_database` (documented ENA APIs through `web_fetch`)
@@ -165,9 +199,9 @@ from repository skills and official web/API results outside SeqOut. It is not
 limited to the ranked report shortlist. Each target gets fresh official-source evidence
 and a separate model conversation, not Sucher's discovery history:
 
-- GEO (GSE/GDS): exact-accession NCBI ESearch/ESummary metadata.
+- GEO (GSE/GDS): paginated NCBI ESearch/ESummary metadata with exact-accession confirmation; searches with more than 100 hits are not silently truncated.
 - SRA/ENA/DRA study and supported BioProject IDs: ENA official study/project XML.
-- ArrayExpress/BioStudies: official BioStudies record JSON.
+- ArrayExpress/BioStudies: official BioStudies record JSON, including the root `accno` identity field.
 - CRA/HRA/PRJCA/OMIX: public NGDC metadata; no login/CAPTCHA/access-control bypass.
 
 Unsupported IDs, unavailable/gated records, truncated evidence and unresolved
@@ -180,13 +214,24 @@ as parsing limitations rather than silently becoming identity-only passes.
 Publication linkage cannot be inferred merely from a
 related topic or a missing citation field. A dataset without report claims is
 checked for official record identity, not all of its cached sample metadata.
+Identity-only outcomes are counted separately from report-claim verified outcomes.
+Report accessions are processed first, then the remaining recorded inventory. Own
+ENA study/BioProject identifiers are compared against co-reported IDs within the
+same authority; conflicting aliases produce a mismatch without model approval.
+This does not prove that arbitrary related accessions identify the same study.
 
 The subagent has no discovery, shell, editing or delegation tools. It does not
 rerun extraction or silently apply suggested corrections. Original extracted data
 and report rows are preserved; disagreements and needed corrections are recorded
 for review. A report returned with partial verification is **not** a verified
-report, and the CLI prints a warning. A separate model context reduces discovery
-context bias; it is not a guarantee of scientific correctness.
+report. Both the CLI and the delivered `response.md` warn about partial collection
+or verification; the unchanged extraction is kept separately for traceability.
+The warning takes precedence over any extraction claim that all rows were verified.
+A separate model context reduces discovery context bias; it is not a guarantee of
+scientific correctness. Compound claims require evidence for every material part.
+Study-level presence of both assays, or `OTHER` library strategy alone, does not
+establish matched Ribo-seq/RNA-seq biological samples. The verifier still relies on
+its fetched source evidence and does not perform a full sample-pairing/QC audit.
 
 ### Verification configuration and cost
 
@@ -217,8 +262,15 @@ Under the existing `results/sucher_*/` workspace:
 - `verification/summary.json`: total, attempted, checked/unchecked, verified,
   partial, mismatched, unverified, failed and pending counts, plus lookup/model
   counts. Checked includes examined-but-unverified source responses; verified is
-  a separate count. `all_processed` does not mean `all_verified`.
-- `verification/report.md`: concise source-check report and limitations.
+  a separate count. `identity_only_verified` and `report_claims_verified` distinguish
+  record identity from fully supported report claims (accession outcomes, not
+  deduplicated report rows). `all_processed` does not mean `all_verified`.
+- `verification/report.md`: per-accession findings, errors, corrections, pending targets and limitations.
+- `verification/selection-audit.jsonl`: every known accession, reported/not-reported
+  status, source outcome and evidence paths. Eligibility remains `not_assessed`:
+  omission from the report is not an exclusion decision, and inclusion does not
+  establish sample matching. There is no eleven-dataset limit; eleven is the
+  default number of report columns.
 - `verification/evidence/`: cached official responses and lookup logs.
 - `status.json`: `execution_status: verifying` during the phase, live
   `source_verification` counters and `source_verification_complete`. The existing
@@ -227,9 +279,19 @@ Under the existing `results/sucher_*/` workspace:
 Only all-positive target/claim outcomes produce a passed source-verification
 summary. Source/model errors are recorded rather than called negative results.
 Fatal authentication errors or cancellation stop the phase with remaining targets
-unchecked. Earlier results and counts are retained. The verifier refuses to
-overwrite existing verification artifacts; automatic resume/reverification is not
-implemented yet.
+unchecked. Provider HTTP 429 stops after the first failing target, returns an
+`interrupted` summary and preserves the remaining targets as pending. The verifier
+disables hidden SDK retries for these model requests; it does not wait indefinitely
+or spend the rest of the run repeating exhausted-allowance requests. Model excerpt
+clipping is explicitly partial and cannot produce a positive verification outcome.
+
+Earlier results and counts are retained. Existing verification artifacts are never
+overwritten. Explicit retries create a new `verification_retries/<id>/` attempt,
+validate the saved task/report/inventory and evidence snapshots, and reuse only
+unchanged supported verified checks with available proof. Legacy report-claim
+successes without relationship evidence are rechecked conservatively. Reused
+checks are labeled and are not fresh source lookups; all nonverified targets and
+previously pending targets are attempted again.
 
 ### Verify a previously completed extraction
 
@@ -244,6 +306,22 @@ uv run python -m agents.verifier --workspace results/sucher_YOUR_RUN
 Optionally pass `--task "original research criteria"`. The command refuses a
 workspace still marked running/verifying, requires a saved extraction report,
 and preserves the extraction data. Do not run competing writers in one workspace.
+
+To recover from an existing partial/interrupted verification after resolving the
+provider allowance or source issue:
+
+```sh
+uv run python -m agents.verifier --workspace results/sucher_YOUR_RUN --retry-from verification
+```
+
+`--retry-from` is a workspace-relative verification directory (for another retry,
+use the previous `verification_retries/<id>` path). The task defaults to the saved
+original criteria; an explicit different task or changed report/inventory is
+rejected rather than silently reusing incompatible checks. A retry preserves the
+old `response.md`, extraction and verification artifacts, updates `status.json`
+with the latest attempt, and writes a warning-bearing `reviewed-report.md` inside
+the new attempt directory. Live retries contact repositories and the configured
+model and can incur API usage; they are not an offline repair of scientific claims.
 
 Deterministic artifact validators and `.xlsx` export remain unimplemented.
 Other local files mentioned within a prompt are not automatically read; pass the

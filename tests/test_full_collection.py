@@ -397,7 +397,9 @@ class FullCollectionTests(unittest.IsolatedAsyncioTestCase):
                 agent, result, client = await self.run_agent([
                     response('Repeated final'), response('Repeated final'),
                 ])
-                self.assertEqual(result, 'Repeated final')
+                self.assertTrue(result.startswith('# Workflow review'))
+                self.assertTrue(result.endswith('Repeated final'))
+                self.assertEqual((self.runtime.workspace / 'extraction-report.md').read_text(), 'Repeated final')
                 self.assertEqual(client.chat.completions.create.await_count, 2)
                 self.assertEqual(sum(call['tool'] == 'complete_collection' for call in self.calls()), 1)
                 status = self.persisted('status.json')
@@ -466,24 +468,27 @@ class FullCollectionCliTests(unittest.TestCase):
     def test_default_cli_does_not_opt_in_or_add_deadlines(self):
         _, config, sucher, runtime = self.invoke([])
         runtime.assert_not_called()
-        sucher.assert_called_once_with(config.return_value)
+        sucher.assert_called_once_with(config.return_value, progress=True, progress_interval=30.0)
 
     def test_cli_partial_consent_and_custom_deadlines_are_forwarded(self):
         _, config, sucher, runtime = self.invoke([
             '--allow-partial-search', '--skill-timeout', '123.5', '--timeout', '456.25',
         ])
         runtime.assert_called_once_with(allow_partial_search=True, skill_timeout=123.5)
-        sucher.assert_called_once_with(config.return_value, runtime=runtime.return_value, timeout=456.25)
+        sucher.assert_called_once_with(config.return_value, runtime=runtime.return_value, timeout=456.25,
+                                       progress=True, progress_interval=30.0)
 
     def test_cli_skill_deadline_alone_does_not_authorize_caps(self):
         _, config, sucher, runtime = self.invoke(['--skill-timeout', '90'])
         runtime.assert_called_once_with(allow_partial_search=False, skill_timeout=90.0)
-        sucher.assert_called_once_with(config.return_value, runtime=runtime.return_value)
+        sucher.assert_called_once_with(config.return_value, runtime=runtime.return_value,
+                                       progress=True, progress_interval=30.0)
 
     def test_cli_partial_consent_alone_keeps_unlimited_deadlines(self):
         _, config, sucher, runtime = self.invoke(['--allow-partial-search'])
         runtime.assert_called_once_with(allow_partial_search=True, skill_timeout=None)
-        sucher.assert_called_once_with(config.return_value, runtime=runtime.return_value)
+        sucher.assert_called_once_with(config.return_value, runtime=runtime.return_value,
+                                       progress=True, progress_interval=30.0)
 
     def test_cli_rejects_nonpositive_deadlines_before_model_configuration(self):
         for flag in ('--timeout', '--skill-timeout'):
