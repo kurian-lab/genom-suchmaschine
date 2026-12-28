@@ -103,16 +103,23 @@ def rows(page, key):
 def search_pages(client, params, max_pages=None):
     cursor = []
     seen = set()
-    count = 0
+    count = collected = 0
     while True:
         page = client.get("/search", params + cursor)
-        rows(page, "results")
+        collected += len(rows(page, "results"))
         count += 1
         yield page
         data = page["data"]
         if "next_cursor" not in data or (data["next_cursor"] is None and data.get("has_more")):
             raise ApiError("SeqOut did not supply the next search cursor")
         next_cursor = data["next_cursor"]
+        total = data.get("total") if data.get("total_is_known") is True else None
+        if type(total) is int and (collected > total or (next_cursor is not None and collected >= total)):
+            raise ApiError("Search continuation contradicts the reported total")
+        if next_cursor is None and type(total) is int and collected != total:
+            raise ApiError(f"Received {collected} of {total} reported search results")
+        if next_cursor is not None and data.get("has_more") is False:
+            raise ApiError("Search continuation contradicts has_more=false")
         if next_cursor is None or count == max_pages:
             return
         if not isinstance(next_cursor, dict):
@@ -152,6 +159,8 @@ def collection_pages(client, path, key, mode, page_size):
             if data["has_more"] and data.get("next_offset") is None:
                 raise ApiError(f"Missing next offset at {path}")
             next_position = data.get("next_offset") if data["has_more"] else None
+        if next_position is not None and type(total) is int and collected >= total:
+            raise ApiError(f"Continuation contradicts reported {total} {key} at {path}")
         if next_position is None:
             if type(total) is int and collected != total:
                 raise ApiError(f"Received {collected} of {total} reported {key} at {path}")
@@ -307,7 +316,7 @@ def export(client, args, output):
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     source = parser.add_mutually_exclusive_group(required=True)
     source.add_argument("--query", help="Dataset search keywords or a SeqOut boolean query")
     source.add_argument("--accession", action="append", help="Project accession; repeat for multiple projects")

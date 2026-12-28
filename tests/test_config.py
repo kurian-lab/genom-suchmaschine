@@ -9,7 +9,7 @@ from unittest.mock import AsyncMock, patch
 from click.testing import CliRunner
 from dotenv import load_dotenv
 
-from config import get_config_llm
+from config import get_config_llm, get_verifier_config
 from main import main
 
 
@@ -21,6 +21,27 @@ class OpenCodeConfigTests(unittest.TestCase):
         self.dotenv = patch("config.load_dotenv")
         self.dotenv.start()
         self.addCleanup(self.dotenv.stop)
+
+    def test_verifier_reuses_provider_with_separate_session(self) -> None:
+        config = get_config_llm()
+        verifier = get_verifier_config(config)
+        self.assertEqual(verifier.model, config.model)
+        self.assertEqual(verifier.api_key, config.api_key)
+        self.assertEqual(verifier.base_url, config.base_url)
+        self.assertNotEqual(verifier.session_id, config.session_id)
+        uuid.UUID(verifier.session_id)
+
+    def test_verifier_model_override(self) -> None:
+        os.environ.update(OPENCODE_PLAN='go', VERIFIER_MODEL='opencode-go/custom-verifier')
+        config = get_config_llm()
+        verifier = get_verifier_config(config)
+        self.assertEqual(verifier.model, 'custom-verifier')
+        self.assertEqual(config.model, 'kimi-k3')
+
+    def test_empty_verifier_model(self) -> None:
+        os.environ['VERIFIER_MODEL'] = ' '
+        with self.assertRaisesRegex(RuntimeError, 'VERIFIER_MODEL'):
+            get_verifier_config(get_config_llm())
 
     def test_console_defaults(self) -> None:
         config = get_config_llm()

@@ -31,4 +31,5 @@ include = ["agents", "agents.*", "skills"]
 
 [tool.setuptools.package-data]
 "agents.sucher" = ["AGENTS.md"]
+"agents.verifier" = ["AGENTS.md"]
 "skills" = ["*.md", "**/*.md", "**/*.py", "**/*.txt", "**/*.csv", "**/*.toml"]

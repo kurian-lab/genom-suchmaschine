@@ -52,6 +52,15 @@ class SucherTests(unittest.IsolatedAsyncioTestCase):
         instructions = request["messages"][0]["content"]
         self.assertIn("You are Sucher", instructions)
         self.assertIn("Default biological dataset discovery report", instructions)
+        header = next(line for line in instructions.splitlines() if line.startswith("| Data quality rank |"))
+        self.assertEqual([column.strip() for column in header.strip("|").split("|")], [
+            "Data quality rank", "Database ID (URL)", "Publication DOI",
+            "Publication description (one sentence)", "Organism", "Dataset description",
+            "Tissue", "Cell line", "Sample condition", "Condition category", "Development stage",
+        ])
+        self.assertNotIn("Cellular context", header)
+        separator = instructions.splitlines()[instructions.splitlines().index(header) + 1]
+        self.assertEqual(len(separator.strip("|").split("|")), 11)
         self.assertIn("Available research tools", instructions)
         self.assertIn("seqout-database", instructions)
         self.assertEqual(request["messages"][1], {
@@ -138,7 +147,10 @@ class SucherTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(agent.partial_reason)
         self.assertTrue(all(call.kwargs["tool_choice"] == "auto" for call in self.create.call_args_list))
         status = json.loads((self.runtime.workspace / "status.json").read_text())
-        self.assertEqual(status["status"], "finished")
+        self.assertEqual(status["status"], "report_returned")
+        self.assertEqual(status["execution_status"], "report_returned")
+        self.assertEqual(status["coverage_status"], "untracked")
+        self.assertFalse(status["collection_complete"])
         self.assertEqual(status["research_steps"], 41)
         self.client.__aexit__.assert_awaited_once()
 
@@ -162,7 +174,10 @@ class SucherTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(all(call.kwargs["tool_choice"] == "auto" for call in self.create.call_args_list))
         self.assertIsNone(agent.partial_reason)
         status = json.loads((self.runtime.workspace / "status.json").read_text())
-        self.assertEqual(status["status"], "finished")
+        self.assertEqual(status["status"], "report_returned")
+        self.assertEqual(status["execution_status"], "report_returned")
+        self.assertEqual(status["coverage_status"], "untracked")
+        self.assertFalse(status["collection_complete"])
         self.assertEqual(status["tool_calls"], 90)
         self.assertEqual(status["response_file"], "response.md")
 

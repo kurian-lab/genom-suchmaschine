@@ -219,14 +219,9 @@ class ToolRuntimeTests(unittest.IsolatedAsyncioTestCase):
             "print('started', flush=True); time.sleep(20)", encoding="utf-8",
         )
         self.runtime.read_skill("seqout-database")
-        original_wait_for = asyncio.wait_for
-
-        async def shorter_wait(awaitable, timeout):
-            return await original_wait_for(awaitable, timeout=0.5)
-
-        with patch("agents.sucher.tools.asyncio.wait_for", side_effect=shorter_wait):
-            result = await self.execute("run_skill", skill="seqout-database",
-                                        script="scripts/seqout.py", args=[])
+        self.runtime.skill_timeout = 0.5
+        result = await self.execute("run_skill", skill="seqout-database",
+                                    script="scripts/seqout.py", args=[])
         self.assertFalse(result["ok"])
         self.assertTrue(result["timed_out"])
         self.assertIn("started", result["stdout"])
@@ -397,11 +392,24 @@ class ToolRuntimeTests(unittest.IsolatedAsyncioTestCase):
             if content is None:
                 path.write_bytes(b"\xff\xfe")
             self.assertFalse((await self.execute("read_result", path=name))["ok"])
-        with patch("agents.sucher.tools.MAX_FILE_BYTES", 1):
-            result = await self.execute("read_result", path="records.json")
-        self.assertFalse(result["ok"])
-        self.assertIn("parsing limit", result["error"])
+        result = await self.execute("read_result", path="records.json")
+        self.assertTrue(result["ok"])
 
+
+    def test_large_jsonl_is_read_incrementally_without_file_size_ceiling(self) -> None:
+        path = self.runtime.workspace / "large.jsonl"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        rows = 33 * 1024
+        with path.open("w", encoding="utf-8") as stream:
+            line = ' ' * 1024 + '{"id": 1}\n'
+            for _ in range(rows):
+                stream.write(line)
+        self.assertGreater(path.stat().st_size, 32 * 1024 * 1024)
+        with patch.object(Path, "read_text", side_effect=AssertionError("Do not read the entire export")):
+            result = self.runtime.read_result("large.jsonl", offset=rows - 2, limit=2)
+        self.assertEqual(result["total_matches"], rows)
+        self.assertEqual(result["records"], [{"id": 1}, {"id": 1}])
+        self.assertIsNone(result["next_offset"])
 
     async def test_non_string_records_path_returns_error_instead_of_crashing(self) -> None:
         self.write_result("records.json", '[{"data": {"results": []}}]')

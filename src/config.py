@@ -1,6 +1,6 @@
 import os
 import uuid
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 from dotenv import find_dotenv, load_dotenv
 from openai import AsyncOpenAI, OpenAI
@@ -77,6 +77,15 @@ class OpenCodeConfig:
             base_url=self.base_url,
             default_headers={"x-opencode-session": self.session_id},
         )
+
+
+def get_verifier_config(config: OpenCodeConfig) -> OpenCodeConfig:
+    """Reuse the provider credentials, with an optional independent verifier model."""
+    model = os.getenv("VERIFIER_MODEL", config.model).strip()
+    model = model.removeprefix("opencode-go/" if config.plan == "go" else "opencode/")
+    if not model:
+        raise RuntimeError("VERIFIER_MODEL must not be empty when configured.")
+    return replace(config, model=model, session_id=str(uuid.uuid4()))
 
 
 def get_config_llm() -> OpenCodeConfig:

@@ -1,12 +1,12 @@
 """Private subprocess entrypoint for trusted, allowlisted scientific clients.
 
-Resource limits and Python write auditing are defense in depth, not an OS
-sandbox. Native libraries and descendants are trusted; use a container for
-untrusted clients or stronger network/filesystem isolation.
+Python write auditing is defense in depth, not an OS sandbox. This worker
+imposes no resource limits. Native libraries and descendants are trusted; use
+a container for untrusted clients or stronger network/filesystem isolation.
 """
 
 import os
-import resource
+
 import runpy
 import sys
 from pathlib import Path
@@ -16,9 +16,7 @@ def main() -> None:
     script = sys.argv[1]
     sys.argv = sys.argv[1:]
     workspace = Path.cwd().resolve()
-    resource.setrlimit(resource.RLIMIT_FSIZE, (32 * 1024 * 1024,) * 2)
-    resource.setrlimit(resource.RLIMIT_AS, (4 * 1024 * 1024 * 1024,) * 2)
-    resource.setrlimit(resource.RLIMIT_CPU, (120, 120))
+
 
     def check_write(value: object) -> None:
         if isinstance(value, int):

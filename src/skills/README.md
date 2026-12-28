@@ -19,7 +19,7 @@ read_skill("geo_database", "references/geo_reference.md")
 run_skill("geo_database", "scripts/search_geo_datasets.py", ["TP53", "--retmax", "5"])
 run_skill("seqout-database", "scripts/seqout.py", [
     "--query", "ribosome profiling", "--search-only",
-    "--max-pages", "1", "--output", "results/seqout_preview.jsonl",
+    "--output", "results/seqout_discovery.jsonl",
 ])
 ```
 
@@ -41,7 +41,7 @@ run_skill("seqout-database", "scripts/seqout.py", [
   launcher must create needed parent directories and enforce this rule, including
   resolved paths, input-derived filenames, sidecars, temporary files, and caches.
   Scripts do not provide a complete filesystem sandbox themselves.
-- Capture stdout/stderr with byte limits. arXiv search, bioRxiv search, and GEO
+- Cache stdout/stderr in full and return bounded model previews. arXiv search, bioRxiv search, and GEO
   searches have stdout-only results. If a durable output is needed, persist the
   captured stream below `results/` using the runtime's supported mechanism; do not
   invent an `--output` argument or pass `>` in `args`.
@@ -55,7 +55,14 @@ run_skill("seqout-database", "scripts/seqout.py", [
 - The runtime enables metadata entrypoints only (see `list_skills`). Bulk/PDF/
   restricted downloads and the broken GEO batch downloader are not exposed.
 - `read_result` parses cached outputs with projection/filtering/pagination; paths
-  are relative to the run workspace and are returned by `run_skill`.
+  are relative to the run workspace and are returned by `run_skill`. JSONL/CSV
+  are read incrementally without the former file-size parsing limit.
+- `check_coverage` reports observed-query discovery/enrichment status;
+  `complete_collection` finishes known SeqOut collection work instead of limiting
+  exports to a report shortlist. SeqOut page caps need operator opt-in via
+  `gsm --allow-partial-search`. No job deadline applies unless configured.
+- See [COVERAGE_AUDIT.md](COVERAGE_AUDIT.md) before claiming other clients are
+  exhaustive; many still return one page or a default subset.
 
 ## Dependencies (source-declared constraints, not new runtime dependencies)
 
@@ -91,14 +98,15 @@ all argparse declarations (including defaults/choices) and exact PubMed signatur
 | `ncbi_sequence_fetch` | `scripts/ncbi_fetch.py`: `fetch-protein ACCESSION...`, `fetch-nucleotide ACCESSION...`, `cds-translate ACCESSION... [--target-length N]`, `search QUERY [--database DB] [--retmax N] [--fetch-sequences]`, `elink ID --dbfrom DB --db DB [--fetch-sequences]`, `gene-protein GENE --organism O [--target-length N] [--retmax N]`, `locus-protein LOCUS [--organism O] [--retmax N]`, `pubmed-proteins PMID [--identifier NAME]`, `patent-search [--patent-number N] [--keywords WORD...] [--organism O] [--retmax N]`, `organism-length --organism O --length N [--retmax N]`. All accept `--output` / `-o`. |
 | `pubmed_database` | `scripts/pubmed_api.py results/file.json FUNCTION ARGS...`; named parameters use `--parameter value`, lists use comma-separated strings. Functions: `search_pubmed`, `fetch_article_abstracts`, `find_linked_biological_data`, `discover_available_links`, `get_full_text_pmc`, `verify_medical_spelling`, `global_database_discovery`, `match_raw_citations`, `cache_results_history`, `fetch_database_summary`. No `--help` support; consult exact signatures. |
 | `ngdc_omix_database` | `scripts/omix.py record ACCESSION [--output results/file.json]`; `request-draft ACCESSION [--output results/request.md]`; `download ACCESSION (--file-id ID [repeatable]\|--all) --dir results/omix [--yes] [--max-size-gb 1] [--dry-run] [--sha256 HEX]`. `scripts/approved_ftp.py (--remote-file /APPROVED/PATH\|--list-dir /APPROVED/DIR) [--user USER] --dir results/authorized [--allow-plaintext-ftp]`. Interactive helper should not be exposed by a noninteractive bounded launcher. |
-| `riboseq-rdp-database` | `scripts/rdp_query.py fields` or `samples --query FIELD=VALUE [--fields A,B] [--limit 100]`, both support `--output results/file`, `--force`, `--timeout 120`; `scripts/rdp_download.py (--manifest CSV\|--url URL) [--filename NAME] --output-dir results/files [--allow-host HOST repeatable] [--download] [--max-mb 1024] [--timeout 60] [--overwrite]`. Preview is default. |
+| `riboseq-rdp-database` | `scripts/rdp_query.py fields` or `samples --query FIELD=VALUE [--fields A,B] [--limit 100]`, both support `--output results/file`, `--force`, optional `--timeout SECONDS` (no default deadline); `scripts/rdp_download.py (--manifest CSV\|--url URL) [--filename NAME] --output-dir results/files [--allow-host HOST repeatable] [--download] [--max-mb 1024] [--timeout 60] [--overwrite]`. Preview is default. |
 | `seqout-database` | `scripts/seqout.py (--query QUERY\|--accession ACCESSION [repeatable]) --output results/file.jsonl [--db geo\|sra\|arrayexpress\|ena\|gsa\|dra\|gea] [--filter KEY=VALUE repeatable] [--search-only] [--max-pages N] [--search-page-size 200] [--metadata-page-size 1000]`. Accessions cannot be combined with search-only/query/filter/db/max-pages. |
 
 ## Runtime safety and network quirks
 
-These are source observations, **not guarantees implemented by this import**.
-A bounded launcher must enforce filesystem/network policy, wall time, subprocess
-tree termination, output volume, memory and disk limits independently.
+These are source observations, not exhaustive-coverage guarantees. The current
+launcher retains write-path policies, credential redaction and subprocess-tree
+cleanup, with optional operator deadlines. It no longer imposes file/memory/CPU
+or default job-time caps; deploy OS/container quotas explicitly if required.
 
 ### Shared clients (arXiv, bioRxiv, Europe PMC, NCBI, PubMed)
 

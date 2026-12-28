@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import csv
-import io
+
 import json
 import os
 import re
@@ -16,6 +16,8 @@ from datetime import datetime, timezone
 from importlib.resources import files
 from pathlib import Path
 
+from agents.sucher.coverage import CoverageLedger
+from agents.sucher.discovery import record_skill_discoveries, record_web_discoveries
 from agents.sucher.web import web_fetch, web_search
 
 SKILLS = {
@@ -49,7 +51,7 @@ PUBMED_FUNCTIONS = {
     "fetch_database_summary",
 }
 PREVIEW_CHARS = 12_000
-MAX_FILE_BYTES = 32 * 1024 * 1024
+
 
 
 def _tool(name: str, description: str, properties: dict, required: list[str]) -> dict:
@@ -61,6 +63,8 @@ def _tool(name: str, description: str, properties: dict, required: list[str]) ->
 
 
 TOOLS = [
+    _tool("check_coverage", "Check query exhaustion, discovered IDs, pending enrichment and failures. Complete coverage refers only to observed SeqOut queries, not biological verification or every archive.", {}, []),
+    _tool("complete_collection", "Finish incomplete observed SeqOut searches without page caps, then enrich ALL pending accessions, including newly discovered linked projects. Each query/accession is attempted once per call; persistent failures remain explicit. May take a long time. Not a tool for fetching private data.", {}, []),
     _tool("list_skills", "List installed research skills and executable scripts.", {}, []),
     _tool("read_skill", "Read a skill's SKILL.md before running it; load references progressively.", {
         "skill": {"type": "string", "enum": list(SKILLS)},
@@ -93,7 +97,7 @@ TOOLS = [
 
 def _validate_value(value: object, schema: dict, name: str) -> None:
     types = {"string": str, "integer": int, "array": list, "object": dict}
-    expected = types.get(schema.get("type"))
+    expected = types.get(str(schema.get("type", "")))
     if expected and (not isinstance(value, expected) or (expected is int and isinstance(value, bool))):
         raise ValueError(f"{name} must be of type {schema['type']}")
     if "enum" in schema and value not in schema["enum"]:
@@ -109,11 +113,18 @@ def _validate_value(value: object, schema: dict, name: str) -> None:
 
 
 class ToolRuntime:
-    def __init__(self, workspace: Path | None = None) -> None:
+    def __init__(self, workspace: Path | None = None, *, allow_partial_search: bool = False,
+                 skill_timeout: float | None = None) -> None:
+        if skill_timeout is not None and skill_timeout <= 0:
+            raise ValueError("skill_timeout must be positive when supplied")
         run_id = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ_") + uuid.uuid4().hex[:8]
         self.workspace = (workspace or Path.cwd() / "results" / f"sucher_{run_id}").absolute()
         self.skills_root = Path(str(files("skills"))).resolve()
         self.loaded: set[str] = set()
+        self.allow_partial_search = allow_partial_search
+        self.skill_timeout = skill_timeout
+        self.coverage = CoverageLedger(self.workspace)
+        self.collection_pass_finished = False
 
     def catalog(self) -> str:
         return "\n".join(f"- {name}: {description}" for name, description in SKILLS.items())
@@ -145,7 +156,11 @@ class ToolRuntime:
                 raise ValueError("Unexpected or missing tool arguments")
             for key, value in args.items():
                 _validate_value(value, schema["properties"][key], key)
-            if name == "list_skills":
+            if name == "check_coverage":
+                result = self.coverage_summary()
+            elif name == "complete_collection":
+                result = await self.complete_collection()
+            elif name == "list_skills":
                 result = {key: {"description": value, "scripts": [f"scripts/{s}" for s in SCRIPTS[key]]}
                           for key, value in SKILLS.items()}
             elif name == "read_skill":
@@ -154,14 +169,16 @@ class ToolRuntime:
                 result = await self.run_skill(**args)
             elif name in {"web_search", "web_fetch"}:
                 result = await (web_search(**args) if name == "web_search" else web_fetch(**args))
+                result = json.loads(self._redact(json.dumps(result, ensure_ascii=False)))
                 evidence = self._save(f"{name}_{uuid.uuid4().hex[:10]}.json", json.dumps(result, ensure_ascii=False))
+                record_web_discoveries(self.workspace, result, evidence, name)
                 result = {key: value for key, value in result.items() if key != "content"}
                 result["evidence_file"] = evidence
             else:
                 result = self.read_result(**args)
             result = {"ok": True, **result}
         except TimeoutError:
-            result = {"ok": False, "error": "Skill exceeded the 120s execution limit; inspect partial cached results and narrow or split the query"}
+            result = {"ok": False, "error": "A configured execution deadline expired; inspect cached partial evidence"}
         except (ValueError, TypeError, OSError, RuntimeError, csv.Error, UnicodeError) as exc:
             result = {"ok": False, "error": str(exc)}
         serialized = self._redact(json.dumps(result, ensure_ascii=False))
@@ -173,6 +190,90 @@ class ToolRuntime:
         with (self.workspace / "tools.jsonl").open("a", encoding="utf-8") as log:
             log.write(self._redact(json.dumps({"tool": name, "arguments": arguments, "result": serialized})) + "\n")
         return serialized
+
+    @staticmethod
+    def _argument_value(args: list[str], flag: str) -> str | None:
+        for index, arg in enumerate(args):
+            name, equal, value = arg.partition("=")
+            if name == flag:
+                return value if equal else (args[index + 1] if index + 1 < len(args) else None)
+        return None
+
+    @staticmethod
+    def _preview_file(path: Path, characters: int) -> str:
+        with path.open(encoding="utf-8", errors="replace") as stream:
+            return stream.read(characters)
+
+    def _redact_file(self, path: Path) -> None:
+        temporary = path.with_name(path.name + ".redacted")
+        try:
+            with path.open(encoding="utf-8", errors="replace") as source, temporary.open("w", encoding="utf-8") as target:
+                for line in source:
+                    target.write(self._redact(line))
+            temporary.replace(path)
+        finally:
+            temporary.unlink(missing_ok=True)
+
+    def coverage_summary(self) -> dict:
+        snapshot = self.coverage.snapshot()
+        discovery, enrichment = snapshot["discovery"], snapshot["enrichment"]
+        return {
+            "status": snapshot["status"], "coverage_scope": snapshot["coverage_scope"],
+            "biological_verification": snapshot["biological_verification"],
+            "discovery": {"status": discovery["status"], "hits": discovery["hits"],
+                          "queries": [{key: value for key, value in query.items() if key != "accessions"}
+                                      for query in discovery["queries"]]},
+            "enrichment": {key: value for key, value in enrichment.items()
+                           if key not in {"pending_accessions", "failed_accessions", "missing_accessions", "unavailable_sections"}},
+            "pending_preview": enrichment["pending_accessions"][:20],
+            "unavailable_section_projects": len(enrichment["unavailable_sections"]),
+            "active_issues": [issue for issue in snapshot["issues"] if issue["active"]][-10:],
+            "coverage_file": "coverage.json",
+        }
+
+    async def complete_collection(self) -> dict:
+        """Exhaust known queries, then collect all pending projects once per call."""
+        self.collection_pass_finished = False
+        if "seqout-database" not in self.loaded:
+            self.read_skill("seqout-database")
+        attempted_queries = 0
+        query_errors = []
+        for query in self.coverage.snapshot()["discovery"]["queries"]:
+            if query["status"] == "complete" or (query["status"] == "limited" and self.allow_partial_search):
+                continue
+            if (not isinstance(query["query"], str) or not query["query"].strip()
+                    or not all(isinstance(pair, list) and len(pair) == 2
+                               and all(isinstance(value, str) for value in pair)
+                               for pair in query["filters"])):
+                query_errors.append({"query": query["key"], "error": "Invalid query/filter arguments require correction; pending enrichment will still run"})
+                continue
+            args = ["--query", query["query"], "--search-only", "--output", "results/complete_search.jsonl"]
+            if query["archive"]:
+                args.extend(["--db", query["archive"]])
+            for key, value in query["filters"]:
+                args.extend(["--filter", f"{key}={value}"])
+            await self.execute("run_skill", json.dumps({
+                "skill": "seqout-database", "script": "scripts/seqout.py", "args": args,
+            }))
+            attempted_queries += 1
+        attempted: set[str] = set()
+        while True:
+            pending = set(self.coverage.pending_accessions()) - attempted
+            if not pending:
+                break
+            for accession in sorted(pending):
+                attempted.add(accession)
+                await self.execute("run_skill", json.dumps({
+                    "skill": "seqout-database", "script": "scripts/seqout.py",
+                    "args": ["--accession", accession, "--output", f"results/enrich_{accession}.jsonl"],
+                }))
+        summary = self.coverage_summary()
+        self.collection_pass_finished = True
+        return {"ok": summary["status"] == "complete", "coverage": summary,
+                "query_errors": query_errors,
+                "attempted_queries": attempted_queries, "attempted_accessions": len(attempted),
+                "tool_log": "tools.jsonl",
+                "note": "Persistent errors remain partial; no accession was silently excluded. Read cached evidence before final reporting."}
 
     def read_skill(self, skill: str, path: str = "SKILL.md", offset: int = 0) -> dict:
         if skill not in SKILLS:
@@ -211,6 +312,11 @@ class ToolRuntime:
             raise ValueError("args must be an array of strings")
         if len(args) > 100 or sum(map(len, args)) > 20_000:
             raise ValueError("Too many skill arguments")
+        if skill == "seqout-database" and not self.allow_partial_search:
+            if any(arg.partition("=")[0] == "--max-pages" for arg in args):
+                reason = "Search page caps require explicit --allow-partial-search consent. Omit --max-pages to exhaust the query."
+                self.coverage.record_rejected_invocation(args, reason)
+                raise ValueError(reason)
         if skill == "ngdc_omix_database" and (not args or args[0] not in {"record", "request-draft", "--help"}):
             raise ValueError("Only OMIX metadata and request drafts are enabled; restricted downloads require human approval")
         if skill == "literature_search_europepmc":
@@ -241,6 +347,8 @@ class ToolRuntime:
                 self._output_path(value, call_dir)
         if skill == "pubmed_database":
             self._output_path(args[0], call_dir)
+        if skill == "seqout-database" and "--help" not in args and not any(arg.partition("=")[0] == "--output" for arg in args):
+            args = [*args, "--output", "results/seqout_export.jsonl"]
         script_path = (self.skills_root / skill / script).resolve()
         if not script_path.is_relative_to(self.skills_root / skill):
             raise ValueError("Script path escapes skill directory")
@@ -267,7 +375,10 @@ class ToolRuntime:
                 stdout=stdout, stderr=stderr, start_new_session=True,
             )
             try:
-                await asyncio.wait_for(process.wait(), timeout=120)
+                if self.skill_timeout is None:
+                    await process.wait()
+                else:
+                    await asyncio.wait_for(process.wait(), timeout=self.skill_timeout)
             except TimeoutError:
                 timed_out = True
             finally:
@@ -280,18 +391,28 @@ class ToolRuntime:
                 stdout.flush()
                 stderr.flush()
                 for path in (stdout_path, stderr_path):
-                    path.write_text(self._redact(path.read_text(encoding="utf-8", errors="replace")), encoding="utf-8")
-        artifacts = [str(p.relative_to(self.workspace)) for p in call_dir.rglob("*") if p.is_file()]
+                    self._redact_file(path)
+                if skill == "seqout-database" and "--help" not in args:
+                    output = self._argument_value(args, "--output")
+                    if output:
+                        self.coverage.observe_seqout(call_dir / output, args, process.returncode, timed_out)
+        artifact_paths = [p for p in call_dir.rglob("*") if p.is_file()]
+        record_skill_discoveries(self.workspace, skill, script, args, artifact_paths)
+        artifacts = [str(p.relative_to(self.workspace)) for p in artifact_paths]
         return {"ok": process.returncode == 0 and not timed_out,
                 "exit_code": process.returncode, "succeeded": process.returncode == 0 and not timed_out,
                 "timed_out": timed_out,
-                "error": "Skill exceeded 120s; inspect partial evidence and split the query" if timed_out else ("Skill exited with an error; inspect stderr" if process.returncode else None),
-                "stdout": stdout_path.read_text(encoding="utf-8")[:5000],
-                "stderr": stderr_path.read_text(encoding="utf-8")[:3000],
+                "error": f"Skill exceeded the configured {self.skill_timeout:g}s deadline; partial evidence retained" if timed_out else ("Skill exited with an error; inspect stderr" if process.returncode else None),
+                "stdout": self._preview_file(stdout_path, 5000),
+                "stderr": self._preview_file(stderr_path, 3000),
                 "stdout_file": str(stdout_path.relative_to(self.workspace)),
                 "stderr_file": str(stderr_path.relative_to(self.workspace)),
                 "files": artifacts[:100], "files_truncated": len(artifacts) > 100,
-                "working_directory": str(call_dir.relative_to(self.workspace))}
+                "working_directory": str(call_dir.relative_to(self.workspace)),
+                "effective_args": args,
+                "coverage": self.coverage_summary() if skill == "seqout-database" else {
+                    "status": "untracked", "reason": "This client's query exhaustion is not certified; successful exit is not exhaustive coverage",
+                }}
 
     def read_result(self, path: str, format: str = "auto", offset: int = 0,
                     limit: int = 10, fields: list[str] | None = None, contains: str = "",
@@ -308,23 +429,34 @@ class ToolRuntime:
             raise ValueError("fields must be an array of dotted field names")
         if not isinstance(contains, str):
             raise ValueError("contains must be text")
-        if resolved.stat().st_size > MAX_FILE_BYTES:
-            raise ValueError("Result is larger than the 32 MiB parsing limit; narrow the source query")
-        text = resolved.read_text(encoding="utf-8")
         if format == "auto":
             format = {".json": "json", ".jsonl": "jsonl", ".csv": "csv"}.get(resolved.suffix, "text")
         if format == "text":
-            return {"path": path, "text": text[offset:offset + 10_000],
-                    "next_offset": offset + 10_000 if len(text) > offset + 10_000 else None}
-        if format == "json":
-            data = json.loads(text)
-            records = data if isinstance(data, list) else [data]
-        elif format == "jsonl":
-            records = [json.loads(line) for line in text.splitlines() if line.strip()]
-        elif format == "csv":
-            records = list(csv.DictReader(io.StringIO(text)))
-        else:
+            with resolved.open(encoding="utf-8") as stream:
+                remaining = offset
+                while remaining:
+                    chunk = stream.read(min(remaining, 64 * 1024))
+                    if not chunk:
+                        break
+                    remaining -= len(chunk)
+                text = stream.read(10_001)
+            return {"path": path, "text": text[:10_000],
+                    "next_offset": offset + 10_000 if len(text) > 10_000 else None}
+        if format not in {"json", "jsonl", "csv"}:
             raise ValueError("Unsupported result format")
+
+        def source_records():
+            with resolved.open(encoding="utf-8") as stream:
+                if format == "json":
+                    data = json.load(stream)
+                    yield from data if isinstance(data, list) else [data]
+                elif format == "jsonl":
+                    for line in stream:
+                        if line.strip():
+                            yield json.loads(line)
+                else:
+                    csv.field_size_limit(sys.maxsize)
+                    yield from csv.DictReader(stream)
         def project(record: object, key: str) -> object:
             value = record
             for part in key.split("."):
@@ -341,23 +473,28 @@ class ToolRuntime:
                     return None
             return value
 
-        if records_path:
-            nested = []
-            for record in records:
-                selected = project(record, records_path)
-                if isinstance(selected, str):
+        def selected_records():
+            for record in source_records():
+                selected = project(record, records_path) if records_path else record
+                if records_path and isinstance(selected, str):
                     try:
                         selected = json.loads(selected)
                     except ValueError:
                         pass
-                if selected is not None:
-                    nested.extend(selected if isinstance(selected, list) else [selected])
-            records = nested
-        if contains:
-            records = [r for r in records if contains.casefold() in json.dumps(r, ensure_ascii=False).casefold()]
-        total = len(records)
-        records = records[offset:offset + limit]
-        if fields:
-            records = [{field: project(record, field) for field in fields} for record in records]
+                if records_path and selected is None:
+                    continue
+                if records_path and isinstance(selected, list):
+                    yield from selected
+                else:
+                    yield selected
+
+        total = 0
+        records = []
+        for record in selected_records():
+            if contains and contains.casefold() not in json.dumps(record, ensure_ascii=False).casefold():
+                continue
+            if offset <= total < offset + limit:
+                records.append({field: project(record, field) for field in fields} if fields else record)
+            total += 1
         return {"path": path, "records": records, "total_matches": total,
                 "next_offset": offset + limit if offset + limit < total else None}

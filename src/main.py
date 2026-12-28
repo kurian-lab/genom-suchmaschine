@@ -6,6 +6,7 @@ import click
 from openai import OpenAIError
 
 from agents.sucher.sucher import Sucher
+from agents.sucher.tools import ToolRuntime
 from config import get_config_llm
 
 
@@ -15,7 +16,16 @@ from config import get_config_llm
     required=True,
     help="Literal text or a path to a UTF-8 text file.",
 )
-def main(prompt: str) -> None:
+@click.option(
+    "--allow-partial-search", is_flag=True,
+    help="Explicitly allow capped searches and a partial shortlist instead of full collection.",
+)
+@click.option("--skill-timeout", type=click.FloatRange(min=0, min_open=True), default=None,
+              help="Optional per-skill deadline in seconds; no deadline by default.")
+@click.option("--timeout", type=click.FloatRange(min=0, min_open=True), default=None,
+              help="Optional whole-run deadline in seconds; no deadline by default.")
+def main(prompt: str, allow_partial_search: bool, skill_timeout: float | None,
+         timeout: float | None) -> None:
     try:
         path = Path(prompt)
         if path.is_file():
@@ -28,7 +38,13 @@ def main(prompt: str) -> None:
         
         click.echo(f"Using: {config_model.model}", err=True)
         
-        agent = Sucher(config_model)
+        options = {}
+        if allow_partial_search or skill_timeout is not None:
+            options["runtime"] = ToolRuntime(allow_partial_search=allow_partial_search,
+                                             skill_timeout=skill_timeout)
+        if timeout is not None:
+            options["timeout"] = timeout
+        agent = Sucher(config_model, **options)
         task = asyncio.run(agent.run(prompt))
         if agent.partial_reason:
             click.echo(f"Warning: Partial report — {agent.partial_reason}", err=True)

@@ -261,7 +261,7 @@ samples.add_argument('--fields', help='Comma-separated returned fields, e.g. TIS
 samples.add_argument('--limit', type=int, default=100, help='Maximum rows (default: 100)')
 command.add_argument('--output', type=Path, help='Save exact stdout to this file')
 command.add_argument('--force', action='store_true', help='Overwrite an existing output')
-command.add_argument('--timeout', type=int, default=120, help='CLI timeout in seconds')
+command.add_argument('--timeout', type=int, default=None, help='Optional CLI timeout in seconds (no deadline by default)')
 ```
 
 ## `seqout-database` / `scripts/seqout.py`

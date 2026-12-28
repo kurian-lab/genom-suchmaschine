@@ -48,7 +48,8 @@ def make_parser() -> argparse.ArgumentParser:
     for command in (fields, samples):
         command.add_argument("--output", type=Path, help="Save exact stdout to this file")
         command.add_argument("--force", action="store_true", help="Overwrite an existing output")
-        command.add_argument("--timeout", type=int, default=120, help="CLI timeout in seconds")
+        command.add_argument("--timeout", type=int, default=None,
+                             help="Optional positive CLI timeout in seconds (default: no deadline)")
     return parser
 
 
@@ -57,8 +58,8 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     if getattr(args, "limit", 100) < 1 or getattr(args, "limit", 100) > 1_000_000:
         parser.error("--limit must be between 1 and 1000000")
-    if args.timeout < 1 or args.timeout > 3600:
-        parser.error("--timeout must be between 1 and 3600 seconds")
+    if args.timeout is not None and args.timeout < 1:
+        parser.error("--timeout must be positive seconds")
     try:
         cmd = build_cli_args(args)
     except ValueError as exc:
@@ -70,20 +71,22 @@ def main(argv: list[str] | None = None) -> int:
     if shutil.which("RDP-Tools") is None:
         print("RDP-Tools was not found on PATH. Install: python -m pip install RiboSeq-DP-Tools", file=sys.stderr)
         return 127
+    timed_out = False
     try:
         process = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                  timeout=args.timeout, check=False)
-    except subprocess.TimeoutExpired:
-        print(f"Query timed out after {args.timeout} seconds", file=sys.stderr)
-        return 124
+    except subprocess.TimeoutExpired as exc:
+        timed_out = True
+        process = subprocess.CompletedProcess(cmd, 124, stdout=exc.stdout or b"",
+                                              stderr=exc.stderr or b"")
+        print(f"Query timed out after {args.timeout} seconds; output may be partial.", file=sys.stderr)
     except OSError as exc:
         print(f"Could not run RDP-Tools: {exc}", file=sys.stderr)
         return 1
     if process.stderr:
         sys.stderr.buffer.write(process.stderr)
     if process.returncode:
-        print(f"RDP-Tools exited with status {process.returncode}; no valid result was saved.", file=sys.stderr)
-        return process.returncode
+        print(f"RDP-Tools exited with status {process.returncode}; output is incomplete and unvalidated.", file=sys.stderr)
     if args.output:
         args.output.parent.mkdir(parents=True, exist_ok=True)
         tmp = args.output.with_name(args.output.name + ".part")
@@ -99,6 +102,12 @@ def main(argv: list[str] | None = None) -> int:
             "tool": "RDP-Tools",
             "argv": cmd[1:],
             "stdout_bytes": len(process.stdout),
+            "completed": process.returncode == 0,
+            "returncode": process.returncode,
+            "timed_out": timed_out,
+            "timeout_seconds": args.timeout,
+            "query_limit": getattr(args, "limit", None),
+            "coverage": "unknown",
             "note": "Raw upstream output; format and results not independently validated",
         }
         audit = args.output.with_name(args.output.name + ".provenance.json")
@@ -107,7 +116,7 @@ def main(argv: list[str] | None = None) -> int:
         print(f"Provenance: {audit}", file=sys.stderr)
     else:
         sys.stdout.buffer.write(process.stdout)
-    return 0
+    return process.returncode
 
 
 if __name__ == "__main__":

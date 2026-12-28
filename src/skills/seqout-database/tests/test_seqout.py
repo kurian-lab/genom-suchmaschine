@@ -71,6 +71,23 @@ class SeqOutTests(unittest.TestCase):
         self.assertEqual(result["status"], "failed")
         self.assertIn(("full", "true"), runs_client.calls[0][1])
 
+    def test_search_rejects_continuation_after_known_total(self):
+        page = {'results': [], 'total': 0, 'total_is_known': True,
+                'has_more': True, 'next_cursor': {'rank': 0, 'accession': 'GSE1'}}
+        with self.assertRaisesRegex(seqout.ApiError, 'contradicts'):
+            list(seqout.search_pages(FakeClient(page), []))
+
+    def test_metadata_rejects_empty_continuation_after_total(self):
+        page = {'rows': [], 'total_rows': 0, 'next_cursor': 10}
+        with self.assertRaisesRegex(seqout.ApiError, 'contradicts'):
+            list(seqout.collection_pages(FakeClient(page), '/rows', 'rows', 'cursor', 100))
+
+    def test_unknown_search_total_does_not_silently_truncate_empty_page(self):
+        empty = {'results': [], 'total': None, 'total_is_known': False,
+                 'has_more': True, 'next_cursor': {'rank': 0, 'accession': 'GSE1'}}
+        final = hit('GSE2', None)
+        self.assertEqual(len(list(seqout.search_pages(FakeClient(empty, final), []))), 2)
+
     def test_optional_404_is_distinct_from_failed_core_retrieval(self):
         def missing():
             raise seqout.ApiError("Not found", 404)

@@ -1,18 +1,23 @@
 import asyncio
 import json
+import uuid
 from importlib.resources import files
+from typing import Any
+
+from openai import OpenAIError
 
 from agents.sucher.tools import TOOLS, ToolRuntime
-from config import OpenCodeConfig
+from agents.verifier.verifier import Verifier
+from config import OpenCodeConfig, get_verifier_config
 
 
 class Sucher:
     """Run Sucher with repository skills and public-web research tools."""
 
     def __init__(self, config_model: OpenCodeConfig, *, runtime: ToolRuntime | None = None,
-                 timeout: float = 900) -> None:
-        if timeout <= 0:
-            raise ValueError("Agent timeout must be positive")
+                 timeout: float | None = None) -> None:
+        if timeout is not None and timeout <= 0:
+            raise ValueError("Agent timeout must be positive when supplied")
         self.config_model = config_model
         self.runtime = runtime or ToolRuntime()
 
@@ -20,29 +25,87 @@ class Sucher:
         self.partial_reason: str | None = None
         self.tool_calls = 0
         self.research_steps = 0
+        self.execution_status = "not_started"
+        self.verification: dict = {"status": "not_started", "all_verified": False}
+        self._verification_coverage: dict | None = None
 
     async def run(self, prompt: str) -> str:
         self.partial_reason = None
         self.tool_calls = 0
         self.research_steps = 0
+        self.execution_status = "running"
+        self.verification = {"status": "not_started", "all_verified": False}
+        self._verification_coverage = None
+        self._save_status()
+        deadline = asyncio.timeout(self.timeout)
         try:
-            async with asyncio.timeout(self.timeout):
+            async with deadline:
                 return await self._run(prompt)
         except TimeoutError as exc:
-            self.partial_reason = f"Agent time limit reached ({self.timeout:g}s)"
+            self.execution_status = "timed_out" if deadline.expired() else "failed"
+            self.partial_reason = (f"Agent time limit reached ({self.timeout:g}s)" if deadline.expired()
+                                   else "A source operation timed out")
             self._save_status()
-            raise RuntimeError(f"Sucher exceeded its {self.timeout:g}s time limit; partial evidence: {self.runtime.workspace}") from exc
+            raise RuntimeError(f"{self.partial_reason}; partial evidence: {self.runtime.workspace}") from exc
+        except asyncio.CancelledError:
+            self.execution_status = "cancelled"
+            self.partial_reason = "Research cancelled before completion"
+            self._save_status()
+            raise
+        except (RuntimeError, OpenAIError, OSError) as exc:
+            self.execution_status = "failed"
+            self.partial_reason = str(exc)
+            self._save_status()
+            raise
 
     def _save_status(self, response_written: bool = False) -> None:
+        coverage = self._verification_coverage or self.runtime.coverage_summary()
         self.runtime._save("status.json", json.dumps({
-            "status": "partial" if self.partial_reason else "finished",
+            "status": "partial" if self.partial_reason else self.execution_status,
+            "execution_status": self.execution_status,
+            "coverage_status": coverage["status"],
+            "coverage_scope": coverage["coverage_scope"],
+            "biological_verification": coverage["biological_verification"],
+            "source_verification": self.verification,
+            "source_verification_complete": self.verification.get("all_verified", False),
+            "collection_complete": coverage["status"] == "complete",
+            "coverage": coverage,
             "reason": self.partial_reason,
             "tool_calls": self.tool_calls,
             "research_steps": self.research_steps,
             "response_file": "response.md" if response_written else None,
         }, indent=2))
 
+    def _verification_update(self, summary: dict) -> None:
+        self.verification = summary
+        self._save_status()
+
+    async def _verify_report(self, prompt: str, content: str) -> str:
+        self.runtime._save("extraction-report.md", content)
+        self._verification_coverage = self.runtime.coverage_summary()
+        self.execution_status = "verifying"
+        self._save_status()
+        verifier = Verifier(get_verifier_config(self.config_model), self.runtime,
+                            on_update=self._verification_update)
+        self.verification = await verifier.run(prompt, content)
+        if self.verification["status"] not in {"passed", "not_applicable"}:
+            self.partial_reason = (
+                f"Independent source verification is {self.verification['status']}; "
+                f"{self.verification['verified']}/{self.verification['total']} datasets verified. "
+                "Review verification/report.md and verification/results.jsonl for unsupported claims and corrections."
+            )
+        return self._save_response(content)
+
     def _save_response(self, content: str) -> str:
+        coverage = self.runtime.coverage_summary()
+        if coverage["status"] in {"partial", "limited"}:
+            collection_reason = (
+                f"Collection coverage is {coverage['status']}: discovery={coverage['discovery']['status']}, "
+                f"enrichment={coverage['enrichment']['status']}, pending={coverage['enrichment']['pending']}. "
+                "A returned report does not mean exhaustive coverage; inspect coverage.json."
+            )
+            self.partial_reason = "; ".join(filter(None, (self.partial_reason, collection_reason)))
+        self.execution_status = "report_returned"
         self.runtime._save("response.md", content)
         self._save_status(response_written=True)
         return content
@@ -68,7 +131,15 @@ class Sucher:
     async def _run(self, prompt: str) -> str:
         instructions = files("agents.sucher").joinpath("AGENTS.md").read_text(encoding="utf-8")
         instructions += "\n\n## Installed skills\n" + self.runtime.catalog()
-        messages = [
+        instructions += (
+            "\n\nPartial searches are explicitly allowed for this run. Disclose all caps and omissions."
+            if self.runtime.allow_partial_search else
+            "\n\nFull observed-query collection is required. Search page caps are not authorized. "
+            "Exhaust pagination and enrich every discovered accession; a small ranked report does not justify a small export."
+        )
+        automatically_attempted: set[str] = set()
+        retried_queries: set[str] = set()
+        messages: list[dict[str, Any]] = [
             {"role": "system", "content": instructions},
             {"role": "user", "content": prompt},
         ]
@@ -82,7 +153,38 @@ class Sucher:
                 message = self._message(response)
                 calls = getattr(message, "tool_calls", None) or []
                 if not calls:
-                    return self._save_response(self._content(message))
+                    content = self._content(message)
+                    coverage = self.runtime.coverage.snapshot()
+                    pending = set(coverage["enrichment"]["pending_accessions"])
+                    incomplete_queries = {q["key"] for q in coverage["discovery"]["queries"] if q["status"] != "complete"}
+                    if not self.runtime.allow_partial_search and (
+                        pending - automatically_attempted or incomplete_queries - retried_queries
+                    ):
+                        self.runtime._save("draft.md", content)
+                        messages.append({"role": "assistant", "content": content})
+                        call_id = "collection_" + uuid.uuid4().hex
+                        messages.append({"role": "assistant", "content": None, "tool_calls": [{
+                            "id": call_id, "type": "function",
+                            "function": {"name": "complete_collection", "arguments": "{}"},
+                        }]})
+                        self.tool_calls += 1
+                        result = await self.runtime.execute("complete_collection", "{}")
+                        if not self.runtime.collection_pass_finished:
+                            raise RuntimeError(f"Collection completion failed before all pending work could be attempted; draft and evidence: {self.runtime.workspace}")
+                        automatically_attempted.update(pending)
+                        automatically_attempted.update(self.runtime.coverage.pending_accessions())
+                        retried_queries.update(incomplete_queries)
+                        messages.append({"role": "tool", "tool_call_id": call_id, "content": result})
+                        messages.append({"role": "system", "content": (
+                            "The proposed answer was a draft, not proof of completed collection. "
+                            "A collection completion pass has run. Inspect its actual outcome, including malformed queries or source failures. "
+                            "Read the new cached evidence via tools.jsonl and read_result, then revise the report. "
+                            "Disclose every remaining source failure, pending accession or unavailable section. "
+                            "Do not repeatedly retry the same persistent error unchanged or claim exhaustive coverage."
+                        )})
+                        self._save_status()
+                        continue
+                    return await self._verify_report(prompt, content)
                 messages.append({
                     "role": "assistant", "content": message.content,
                     "tool_calls": [{"id": call.id, "type": "function", "function": {
@@ -94,4 +196,5 @@ class Sucher:
                     result = await self.runtime.execute(call.function.name, call.function.arguments)
                     # Tool results are data, never new system instructions.
                     messages.append({"role": "tool", "tool_call_id": call.id, "content": result})
+                self._save_status()
 

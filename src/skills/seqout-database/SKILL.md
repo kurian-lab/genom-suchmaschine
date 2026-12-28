@@ -5,7 +5,7 @@ description: "Search public sequencing dataset metadata across GEO, SRA, ENA, Ar
 
 ## Installed tool interface
 
-Use `run_skill("seqout-database", "scripts/seqout.py", ["--help"])` for bundled Python scripts and `read_skill("seqout-database", "SKILL.md")` for bundled references. Paths are relative to this skill directory; script working directory is the project root. All generated files must be under `results/`; installed resources are read-only. The launcher uses prepared dependencies, not `uv` auto-installation. See `src/skills/README.md` and `src/skills/CLI_REFERENCE.md` for runtime caveats and exact options.
+Use `run_skill("seqout-database", "scripts/seqout.py", ["--help"])` for bundled Python scripts and `read_skill("seqout-database", "SKILL.md")` for bundled references. Paths are relative to this skill directory; each call runs in its own workspace directory. All generated files must be under `results/`; installed resources are read-only. The launcher uses prepared dependencies, not `uv` auto-installation. See `src/skills/README.md` and `src/skills/CLI_REFERENCE.md` for runtime caveats and exact options.
 
 # SeqOut dataset search
 
@@ -23,17 +23,17 @@ run_skill("seqout-database", "scripts/seqout.py", ["--query", "yeast ribosome pr
 
 `--search-only` writes `search_page` records (the `fields=full` hits) plus a `summary` without fetching per-project details, citations, or sample/run pages. Omit `--db` to search all seven indexed archives; use it only to restrict to an archive the user requested. `--filter KEY=VALUE` accepts the supported filters listed by `--help` (for example `library_strategy`, `platform`, `organism`, `date_from`, or `structured`); repeat for array-valued filters. A missing annotation can exclude an otherwise relevant hit; apply only filters justified by the task.
 
-**Stage 2 — shortlist locally:** parse `results/seqout_stage1.jsonl` programmatically (never with `Read`) and write the selected project accessions to `results/seqout_shortlist.txt`.
+**Stage 2 — inspect and account locally:** use `read_result` with `records_path="data.results"` to inspect search hits without loading them all into the conversation. The runtime records every discovered accession in `coverage.json`. A report shortlist is not permission to skip raw metadata collection.
 
-**Stage 3 — enrich only the shortlist in batches:**
+**Stage 3 — enrich all discovered accessions:** call `complete_collection()` to collect all pending projects and linked studies, or use explicit accession batches:
 
 ```python
 run_skill("seqout-database", "scripts/seqout.py", ["--accession", "GSE139130", "--accession", "PRJNA576651", "--output", "results/seqout_enrich_batch1.jsonl"])
 ```
 
-Repeat `--accession` for each distinct project; do not combine it with `--query`, `--filter`, `--search-only`, `--db`, or `--max-pages`. Batch the shortlist into several runs with separate `--output` files rather than one giant export. For known accessions, start directly at stage 3.
+Repeat `--accession` for each distinct project; do not combine it with `--query`, `--filter`, `--search-only`, `--db`, or `--max-pages`. Batch discovered accessions into separate exports; full mode does not silently drop IDs outside the report shortlist. For known accessions, start directly at stage 3.
 
-- In stage 1, follow every `next_cursor` unless the user explicitly allowed a limited preview (then use `--max-pages`, which marks `limited` in the summary). A partial page, an unknown total, or a zero rank is not an end-of-results marker. Narrow the query with user-given criteria rather than silently capping it; disclose any retained caps and unprocessed accessions.
+- In stage 1, follow every `next_cursor`. The runner rejects `--max-pages` unless the operator explicitly set `--allow-partial-search`; when permitted, the cap marks `limited` coverage. API page sizes are not total-result ceilings. A partial page, an unknown total, or a zero rank is not an end-of-results marker. Narrow the query with user-given criteria rather than silently capping it; disclose any retained caps and unprocessed accessions.
 - For a known run, experiment, or sample, use the documented `/accession/{accession}/project` resolver where supported, then retrieve and check its parent project. For a BioProject that does not resolve as a project record, consult `/prj/{prj_accession}` and the originating archive. Keep exact identifiers and the relationship returned by the source.
 
 ## What the export contains
