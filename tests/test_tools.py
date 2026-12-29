@@ -69,6 +69,34 @@ class ToolRuntimeTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIn(name, self.runtime.loaded)
         self.assertEqual(len(self.runtime.catalog().splitlines()), 10)
 
+    async def test_rdp_metadata_help_does_not_require_external_executable(self) -> None:
+        self.runtime.read_skill("riboseq-rdp-database")
+        with patch.dict(os.environ, {"PATH": "/nonexistent"}):
+            result = await self.execute("run_skill", skill="riboseq-rdp-database",
+                                        script="scripts/rdp_query.py", args=["samples", "--help"])
+        self.assertTrue(result["ok"], result)
+        self.assertIn("ScientificName", result["stdout"])
+        self.assertIn("Single-response row cap", result["stdout"])
+        self.assertNotIn("--output", result["effective_args"])
+
+    async def test_rdp_launcher_supplies_default_raw_output_path(self) -> None:
+        self.runtime.skills_root = self.root / "skills"
+        root = self.runtime.skills_root / "riboseq-rdp-database"
+        (root / "scripts").mkdir(parents=True)
+        (root / "SKILL.md").write_text("Offline metadata fixture")
+        (root / "scripts/rdp_query.py").write_text(
+            "import argparse\nfrom pathlib import Path\n"
+            "p=argparse.ArgumentParser(); p.add_argument('action'); p.add_argument('--output'); a=p.parse_args()\n"
+            "Path(a.output).write_text('[]')\n"
+        )
+        self.runtime.read_skill("riboseq-rdp-database")
+        result = await self.execute("run_skill", skill="riboseq-rdp-database",
+                                    script="scripts/rdp_query.py", args=["fields"])
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(result["effective_args"], ["fields", "--output", "results/rdp_metadata.json"])
+        self.assertTrue(any(path.endswith("results/rdp_metadata.json") for path in result["files"]))
+        self.assertEqual(result["coverage"]["status"], "untracked")
+
     async def test_noncanonical_aliases_are_not_skill_ids(self) -> None:
         for alias in ("seqout_database", "riboseq_rdp_database", "europepmc",
                       "europe-pmc", "seqout", "missing"):

@@ -79,7 +79,7 @@ also requires Unix `fcntl`. No dependency installation was performed by this imp
 | NCBI sequence, PubMed | Local `scienceskillscommon` plus `python-dotenv`, unpinned. |
 | OMIX `omix.py` | `requests>=2.31,<3`, `beautifulsoup4>=4.12,<5` (copied `requirements.txt`). |
 | OMIX `approved_ftp.py` | Standard library only; interactive credentials and FTP/FTPS support required. |
-| RDP `rdp_query.py` | Standard library wrapper plus `RiboSeq-DP-Tools` (unpinned), exposing **`RDP-Tools` on PATH**. Its transitive dependencies/caches are external to this import. |
+| RDP `rdp_query.py` | Standard-library direct metadata HTTP client; no `RDP-Tools` executable or `RiboSeq-DP-Tools` dependency. |
 | RDP `rdp_download.py`, SeqOut | Standard library only. |
 | Shared package | `http_client.py` itself needs no third-party packages. Its preserved upstream `pyproject.toml` declares unpinned `selenium` and `webdriver-manager`, with `hatchling` as build backend. These are **not imported by the copied clients** and are not needed for direct local imports. |
 
@@ -98,7 +98,7 @@ all argparse declarations (including defaults/choices) and exact PubMed signatur
 | `ncbi_sequence_fetch` | `scripts/ncbi_fetch.py`: `fetch-protein ACCESSION...`, `fetch-nucleotide ACCESSION...`, `cds-translate ACCESSION... [--target-length N]`, `search QUERY [--database DB] [--retmax N] [--fetch-sequences]`, `elink ID --dbfrom DB --db DB [--fetch-sequences]`, `gene-protein GENE --organism O [--target-length N] [--retmax N]`, `locus-protein LOCUS [--organism O] [--retmax N]`, `pubmed-proteins PMID [--identifier NAME]`, `patent-search [--patent-number N] [--keywords WORD...] [--organism O] [--retmax N]`, `organism-length --organism O --length N [--retmax N]`. All accept `--output` / `-o`. |
 | `pubmed_database` | `scripts/pubmed_api.py results/file.json FUNCTION ARGS...`; named parameters use `--parameter value`, lists use comma-separated strings. Functions: `search_pubmed`, `fetch_article_abstracts`, `find_linked_biological_data`, `discover_available_links`, `get_full_text_pmc`, `verify_medical_spelling`, `global_database_discovery`, `match_raw_citations`, `cache_results_history`, `fetch_database_summary`. No `--help` support; consult exact signatures. |
 | `ngdc_omix_database` | `scripts/omix.py record ACCESSION [--output results/file.json]`; `request-draft ACCESSION [--output results/request.md]`; `download ACCESSION (--file-id ID [repeatable]\|--all) --dir results/omix [--yes] [--max-size-gb 1] [--dry-run] [--sha256 HEX]`. `scripts/approved_ftp.py (--remote-file /APPROVED/PATH\|--list-dir /APPROVED/DIR) [--user USER] --dir results/authorized [--allow-plaintext-ftp]`. Interactive helper should not be exposed by a noninteractive bounded launcher. |
-| `riboseq-rdp-database` | `scripts/rdp_query.py fields` or `samples --query FIELD=VALUE [--fields A,B] [--limit 100]`, both support `--output results/file`, `--force`, optional `--timeout SECONDS` (no default deadline); `scripts/rdp_download.py (--manifest CSV\|--url URL) [--filename NAME] --output-dir results/files [--allow-host HOST repeatable] [--download] [--max-mb 1024] [--timeout 60] [--overwrite]`. Preview is default. |
+| `riboseq-rdp-database` | `scripts/rdp_query.py fields` or `samples --query FIELD=VALUE [--fields A,B] [--limit 100]` (range 1–1000000), both support `--output results/file`, `--force`, optional positive `--timeout SECONDS` (default `None`, no deadline). Default sample fields: `Run,SRAStudy,BioProject,TISSUE,CELL_LINE,ScientificName`; use `ScientificName`, not `ORGANISM`. Separate bundled downloader (disabled in the app): `scripts/rdp_download.py (--manifest CSV\|--url URL) [--filename NAME] --output-dir results/files [--allow-host HOST repeatable] [--download] [--max-mb 1024] [--timeout 60] [--overwrite]`. Preview is default. |
 | `seqout-database` | `scripts/seqout.py (--query QUERY\|--accession ACCESSION [repeatable]) --output results/file.jsonl [--db geo\|sra\|arrayexpress\|ena\|gsa\|dra\|gea] [--filter KEY=VALUE repeatable] [--search-only] [--max-pages N] [--search-page-size 200] [--metadata-page-size 1000]`. Accessions cannot be combined with search-only/query/filter/db/max-pages. |
 
 ## Runtime safety and network quirks
@@ -187,12 +187,37 @@ or default job-time caps; deploy OS/container quotas explicitly if required.
 
 ### RDP
 
-- Queries execute external `RDP-Tools database ...` through `subprocess.run`
-  without a shell, buffering stdout/stderr. `--timeout` (1–3600 s) bounds that
-  child call, not necessarily its descendants or the application's total work.
-  Upstream network endpoints, caches, and transitive dependencies need a separate
-  review. The portal is `https://rdp.ucc.ie/home`; wrappers do not implement a
-  guessed REST API. Query outputs have provenance JSON sidecars and temporary files.
+- Metadata queries use standard-library HTTP, not an external subprocess.
+  Field discovery is `https://rdp.ucc.ie/api/samples/fields/`, a JSON list of
+  strings. Each samples call fetches live fields and rejects unknown query or
+  selected fields. `ScientificName` is valid; `ORGANISM` is rejected with a
+  `ScientificName` hint, never silently aliased.
+- Samples use `https://rdp.ucc.ie/api/samples` with direct field parameters
+  (for example `?TISSUE=Heart`). Prior live probes found that
+  `?query=TISSUE=Heart` ignored the filter and returned unrelated rows; direct
+  `?TISSUE=Heart` worked and an impossible direct `TISSUE` value returned `[]`.
+  These observations do not establish pagination, total counts or biological relevance.
+- The CLI still accepts one `--query FIELD=VALUE`. Default selected fields are
+  `Run,SRAStudy,BioProject,TISSUE,CELL_LINE,ScientificName`. The filter column is
+  included in effective fields even if omitted from `--fields`; every returned
+  row must contain that column with an exactly matching scalar value. Missing,
+  contradictory or non-scalar filter values fail validation, not become zero hits.
+- `--limit` defaults to 100 (range 1–1000000); it is a query cap, not a total.
+  `--timeout` defaults to `None` (no deadline); positive seconds opt in, with no
+  arbitrary upper bound. Network/protocol/validation failures return nonzero,
+  including 124 for timeout, and preserve available raw bodies.
+- With `--output`, samples save exact raw JSON response bytes, an appended
+  `.fields.json` sidecar with the raw discovery body, and `.provenance.json`
+  recording completion, filter validation, errors, limit and coverage. `fields`
+  saves its raw body plus provenance. Bodies remain raw even on validation failure;
+  missing bodies must not be fabricated as empty results. Without `--output`,
+  the raw main response body goes to stdout. `--force` permits output replacement.
+- `completed: true` means successful retrieval and applicable validation, not
+  exhaustive discovery or biological matching. Coverage is always `unknown`,
+  `pagination_verified` is false: no verified pagination/total contract exists,
+  even for a short or empty response.
+- The following downloader is separate from metadata access and remains disabled
+  in the app; its standalone behavior and safety requirements are unchanged.
 - Downloads are preview-only unless `--download` is given. HTTPS only, exact host
   allowlisting (`rdp.ucc.ie` initially), up to six validated redirect hops, no IP
   literal/local-host URLs. Hostname checks do **not** pin DNS or reject every

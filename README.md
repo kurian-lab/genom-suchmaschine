@@ -43,6 +43,36 @@ search the web, fetch official source records/APIs, and parse cached evidence.
 The OpenCode model must support OpenAI-compatible function/tool calling. The
 agent sends tool results back to the model until it can produce a final answer.
 
+### Skill prerequisite recovery
+
+Installed skills must still have their `SKILL.md` loaded before execution. If the
+model skips that step, the runtime rejects the invocation **without launching a
+process** and returns a structured recovery issue. Sucher automatically loads the
+instructions, then asks the model to rebuild the same operation with documented
+arguments and `retry_of` referencing that issue. It does not guess arguments or
+silently execute an unread skill. PubMed dispatcher mistakes receive a usage hint:
+`[results/file.json, search_pubmed, QUERY, --max_results, N]` (not `search`,
+`--retmax` or `--output`).
+
+Each issue permits one linked substantive retry; help calls, reading instructions,
+or unrelated unlinked successes do not count as recovery. Instruction preparation
+is performed once per skill/script. If the model tries to finish with a retryable
+operation still unexecuted, the proposed answer is saved as `recovery-draft.md`
+and it receives one final correction opportunity, not an infinite retry loop.
+If recovery remains unsuccessful, `response.md`, the CLI warning and `status.json`
+explicitly disclose the invocation-level gap—even if independent verification
+passes. This does not mean an entire database was unsearched or that a query
+returned zero hits.
+
+`skill-execution.json` is created only when a recoverable preparation issue occurs.
+It preserves the original rejection, corrected retry arguments/outcome, and
+resolved/unresolved status; `status.json` exposes the same summary under
+`skill_execution`. Standalone verification retries preserve and display these
+extraction gaps rather than treating verification as a new discovery search.
+Ordinary network/skill failures remain in their normal tool logs and coverage;
+this recovery ledger is not a certificate of source exhaustion or metadata quality.
+Previously saved results are not retroactively changed or rerun.
+
 ### Terminal progress
 
 The CLI prints important phase changes and a heartbeat every 30 seconds to stderr,
@@ -96,10 +126,24 @@ putting all references into every model request. The runtime exposes metadata
 entrypoints, not every bundled downloader. Raw read/PDF downloads, restricted
 access, arbitrary shell commands and arbitrary code execution are disabled.
 
-Run `uv sync` after updating. RDP metadata queries additionally require the
-`RDP-Tools` executable from `RiboSeq-DP-Tools` on `PATH`. If unavailable, install
-it in a separate environment and expose its executable. It is not a project
-dependency because its upstream package pins a large, older dependency stack.
+Run `uv sync` after updating. RDP metadata queries use a standard-library HTTP
+client directly against `https://rdp.ucc.ie/api/samples` and
+`https://rdp.ucc.ie/api/samples/fields/`; no `RDP-Tools` executable or
+`RiboSeq-DP-Tools` installation is required. Each samples call discovers live
+fields: use `ScientificName` for organism filters, not `ORGANISM` (rejected with
+a hint, never silently aliased). The CLI remains `fields` /
+`samples --query FIELD=VALUE`; the HTTP request uses the field directly (for example,
+`?TISSUE=Heart`), not `?query=TISSUE=Heart`, which prior live probes found ignored
+the filter. Returned rows must pass exact scalar filter validation, including
+presence of the filter column; this is not biological-match verification.
+With `--output`, raw sample bytes, a `.fields.json` discovery body and a
+`.provenance.json` completion/validation/error/limit record are saved, including
+available bodies on failure; `fields` saves its raw body and provenance. Without
+`--output`, the raw main response body goes to stdout. Coverage remains
+`unknown` and `pagination_verified` is always false, even for short or empty
+results: no pagination or total-count contract has been verified. See
+`src/skills/riboseq-rdp-database/SKILL.md` for options and artifact semantics.
+This metadata client does not enable raw data downloads in the app.
 NCBI clients optionally use `NCBI_API_KEY`, `USER_EMAIL` and `NCBI_TOOL` from
 your `.env`/environment. For GEO, the launcher supplies `USER_EMAIL` as `--email`
 when configured and no explicit email was given; it is not put into the system prompt.
@@ -158,9 +202,11 @@ uv run gsm --skill-timeout 600 --timeout 7200 --prompt ./input.txt
 ```
 
 Cancellation or a configured deadline terminates the worker process group and
-preserves partial evidence. The RDP wrapper also no longer has a hidden default
-120-second deadline. Broad searches can now take a long time and use substantial
-disk, RAM, network traffic, API allowances and model charges; narrow criteria only
+preserves partial evidence. The direct RDP metadata client has no default
+deadline (`--timeout` defaults to `None`); positive seconds opt in. Network,
+protocol and validation errors return nonzero (124 for timeout) while preserving
+available raw response bodies. Broad searches can now take a long time and use
+substantial disk, RAM, network traffic, API allowances and model charges; narrow criteria only
 when justified by the task, or cancel explicitly when necessary.
 
 ### Execution status versus coverage
@@ -182,8 +228,9 @@ when justified by the task, or cancel explicitly when necessary.
 Scripts run in dedicated working directories with sanitized environments and
 Python write auditing; model credentials are not passed to them. Only reviewed
 metadata clients can execute. This is **not an OS sandbox**: native dependencies
-and external `RDP-Tools` are trusted. Use a container/egress policy for stronger
-isolation. Web DNS checks are not a hard boundary against DNS rebinding.
+remain trusted; RDP metadata no longer launches an external executable. Use a
+container/egress policy for stronger isolation. Web DNS checks are not a hard
+boundary against DNS rebinding.
 
 ## Independent source-verifier subagent
 

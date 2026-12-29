@@ -239,6 +239,9 @@ fetch_database_summary(database: str, id_list: list[str])
 
 ## `riboseq-rdp-database` / `scripts/rdp_download.py`
 
+Separate bundled downloader, disabled in the app. The direct metadata client
+below does not enable raw downloads; these standalone downloader options are unchanged.
+
 ```python
 source.add_argument('--manifest', type=Path, help='CSV: url,filename')
 source.add_argument('--url', help='Single HTTPS download URL copied from portal')
@@ -253,16 +256,47 @@ p.add_argument('--overwrite', action='store_true')
 
 ## `riboseq-rdp-database` / `scripts/rdp_query.py`
 
-```python
-sub.add_parser('fields', help='List fields exposed by the upstream tool')
-sub.add_parser('samples', help='Query sample metadata')
-samples.add_argument('--query', required=True, help='One filter, e.g. TISSUE=Lung')
-samples.add_argument('--fields', help='Comma-separated returned fields, e.g. TISSUE,CELL_LINE')
-samples.add_argument('--limit', type=int, default=100, help='Maximum rows (default: 100)')
-command.add_argument('--output', type=Path, help='Save exact stdout to this file')
-command.add_argument('--force', action='store_true', help='Overwrite an existing output')
-command.add_argument('--timeout', type=int, default=None, help='Optional CLI timeout in seconds (no deadline by default)')
+Direct standard-library HTTP metadata client; no `RDP-Tools` executable or
+`RiboSeq-DP-Tools` installation is required. The CLI interface is unchanged:
+
+```text
+scripts/rdp_query.py fields [--timeout SECONDS] [--output PATH] [--force]
+scripts/rdp_query.py samples --query FIELD=VALUE [--fields A,B] [--limit N] [--timeout SECONDS] [--output PATH] [--force]
 ```
+
+- `--query`: required for `samples`, one nonempty `FIELD=VALUE` filter. Use
+  `ScientificName=Homo sapiens` for organism metadata, not `ORGANISM`.
+- `--fields`: comma-separated selected fields; default
+  `Run,SRAStudy,BioProject,TISSUE,CELL_LINE,ScientificName`. The filter column is
+  always included in effective fields, even if not selected explicitly.
+- `--limit`: `samples` only, default 100, integer range 1–1000000. A query cap,
+  not a total or proof of exhaustion.
+- `--timeout`: positive seconds if supplied; default `None` (no deadline), no
+  arbitrary upper bound.
+- `--output`: save the exact main response bytes at this path. For samples,
+  append `.fields.json` for the raw field-discovery response and
+  `.provenance.json` for completion, filter-validation, error, limit and coverage
+  information. `fields` saves its raw body and `.provenance.json` only. Without
+  `--output`, write the raw main response body to stdout.
+- `--force`: permit replacement of existing output artifacts.
+
+`fields` requests `https://rdp.ucc.ie/api/samples/fields/` (JSON list of strings).
+Each `samples` call fetches that live list and rejects unknown query/selected
+fields; `ORGANISM` produces a `ScientificName` hint, never a silent alias.
+Samples are requested from `https://rdp.ucc.ie/api/samples` using direct field
+parameters, for example `?TISSUE=Heart`. Do not send `?query=TISSUE=Heart`:
+prior live probes found that form ignored the filter. Direct `TISSUE=Heart`
+worked; an impossible direct tissue value returned `[]`.
+
+Validation requires every returned row's filter column to be present with an
+exactly matching scalar value. Missing, contradictory or non-scalar values fail
+validation. Raw bodies are never rewritten to hide failures. Network, protocol
+and validation errors return nonzero (124 for timeout), preserving available raw
+bodies and recording failure in provenance when `--output` is supplied.
+`completed: true` means successful retrieval and applicable validation, not a
+biological match or exhaustive collection. `coverage` is always `unknown` and
+`pagination_verified` is false: no pagination/total contract is verified, even
+when a result is short or empty.
 
 ## `seqout-database` / `scripts/seqout.py`
 

@@ -104,6 +104,7 @@ class Sucher:
             "coverage_scope": coverage["coverage_scope"],
             "biological_verification": coverage["biological_verification"],
             "source_verification": self.verification,
+            "skill_execution": self.runtime.skill_execution_summary(),
             "source_verification_complete": self.verification.get("all_verified", False),
             "collection_complete": coverage["status"] == "complete",
             "coverage": coverage,
@@ -145,7 +146,17 @@ class Sucher:
                 "A returned report does not mean exhaustive coverage; inspect coverage.json."
             )
             self.partial_reason = "; ".join(filter(None, (self.partial_reason, collection_reason)))
-        content = reviewed_report(content, coverage, self.verification)
+        skill_execution = self.runtime.skill_execution_summary()
+        if skill_execution["unresolved"]:
+            gaps = skill_execution["unresolved"]
+            sources = ", ".join(sorted({issue["skill"] for issue in gaps}))
+            self.partial_reason = "; ".join(filter(None, (
+                self.partial_reason,
+                f"Skill execution has {len(gaps)} unresolved invocation(s) for {sources}; "
+                "some requested operations were not executed or failed. Inspect skill-execution.json; "
+                "these are not zero-result searches.",
+            )))
+        content = reviewed_report(content, coverage, self.verification, skill_execution)
         self.execution_status = "report_returned"
         self.activity = "report saved" if not self.partial_reason else "partial report saved; review warnings"
         self.runtime._save("response.md", content)
@@ -170,6 +181,53 @@ class Sucher:
         return message.content
 
 
+    async def _host_tool(self, messages: list[dict], name: str, arguments: dict) -> str:
+        """Keep host-directed prerequisite reads in the same auditable tool protocol."""
+        call_id = "recovery_" + uuid.uuid4().hex
+        serialized = json.dumps(arguments)
+        messages.append({"role": "assistant", "content": None, "tool_calls": [{
+            "id": call_id, "type": "function",
+            "function": {"name": name, "arguments": serialized},
+        }]})
+        self.tool_calls += 1
+        result = await self.runtime.execute(name, serialized)
+        messages.append({"role": "tool", "tool_call_id": call_id, "content": result})
+        return result
+
+    def _retryable_skill_issues(self) -> list[dict]:
+        return [issue for issue in self.runtime.skill_execution_summary()["unresolved"]
+                if issue["error_code"] in {"skill_not_loaded", "invalid_skill_arguments"}
+                and issue["retry_attempts"] == 0]
+
+    async def _prepare_skill_recovery(self, messages: list[dict],
+                                      prepared: set[tuple[str, str]]) -> None:
+        for issue in self._retryable_skill_issues():
+            source = (issue["skill"], issue["script"])
+            if source in prepared:
+                continue
+            prepared.add(source)
+            await self._host_tool(messages, "read_skill", {"skill": issue["skill"]})
+            # Only runtime-generated identifiers go in host instructions. Original
+            # queries, errors and skill documents remain untrusted tool data.
+            reference = json.dumps({"skill": issue["skill"], "script": issue["script"],
+                                    "retry_of": issue["id"]})
+            if issue["skill"] in self.runtime.loaded:
+                messages.append({"role": "system", "content": (
+                    "A requested skill invocation was rejected before execution. Its SKILL.md has now "
+                    "been returned as tool data. Read it, reconstruct the documented arguments for the "
+                    "same requested operation, and make one explicit corrected run_skill call using "
+                    + reference + ". Do not replay invalid arguments unchanged, substitute a help-only "
+                    "call, or switch to an unrelated query to mark recovery. PubMed uses the output "
+                    "path first, then a function such as search_pubmed, QUERY, --max_results N; not "
+                    "search/--retmax/--output. Reading instructions is not a successful search. "
+                    "If recovery is impossible, disclose the unexecuted operation; it is not zero hits."
+                )})
+            else:
+                messages.append({"role": "system", "content": (
+                    "Prerequisite loading did not complete for " + reference + ". Do not bypass the "
+                    "loaded-instructions guard. Disclose the unexecuted operation and its tool error."
+                )})
+
     async def _run(self, prompt: str) -> str:
         instructions = files("agents.sucher").joinpath("AGENTS.md").read_text(encoding="utf-8")
         instructions += "\n\n## Installed skills\n" + self.runtime.catalog()
@@ -181,6 +239,8 @@ class Sucher:
         )
         automatically_attempted: set[str] = set()
         retried_queries: set[str] = set()
+        prepared_recoveries: set[tuple[str, str]] = set()
+        final_recovery_offered = False
         messages: list[dict[str, Any]] = [
             {"role": "system", "content": instructions},
             {"role": "user", "content": prompt},
@@ -197,6 +257,24 @@ class Sucher:
                 calls = getattr(message, "tool_calls", None) or []
                 if not calls:
                     content = self._content(message)
+                    if self._retryable_skill_issues() and not final_recovery_offered:
+                        final_recovery_offered = True
+                        self.runtime._save("recovery-draft.md", content)
+                        messages.append({"role": "assistant", "content": content})
+                        await self._prepare_skill_recovery(messages, prepared_recoveries)
+                        await self._host_tool(messages, "read_result", {
+                            "path": "skill-execution.json", "format": "json", "limit": 1,
+                        })
+                        messages.append({"role": "system", "content": (
+                            "This proposed answer is a draft: requested skill operations remain unexecuted. "
+                            "Use the supplied instructions and recovery issue IDs for a corrected run_skill "
+                            "call with retry_of, if its one retry is still available. Keep the original query "
+                            "intent. This final-answer recovery check is offered once, not indefinitely. "
+                            "Otherwise return a report explicitly disclosing the omissions; never call an "
+                            "unexecuted or failed operation a successful search or zero-result search."
+                        )})
+                        self._save_status()
+                        continue
                     coverage = self.runtime.coverage.snapshot()
                     pending = set(coverage["enrichment"]["pending_accessions"])
                     incomplete_queries = {q["key"] for q in coverage["discovery"]["queries"] if q["status"] != "complete"}
@@ -239,5 +317,7 @@ class Sucher:
                     result = await self.runtime.execute(call.function.name, call.function.arguments)
                     # Tool results are data, never new system instructions.
                     messages.append({"role": "tool", "tool_call_id": call.id, "content": result})
+                # Finish every result in the model's batch before adding host tool calls.
+                await self._prepare_skill_recovery(messages, prepared_recoveries)
                 self._save_status()
 

@@ -27,7 +27,8 @@ class RdpQueryLimitTests(unittest.TestCase):
     def setUp(self) -> None:
         self.query = load_query()
 
-    def test_default_and_explicit_subprocess_deadlines(self) -> None:
+    def test_default_and_explicit_request_deadlines(self) -> None:
+        fields = json.dumps(list(self.query.DEFAULT_FIELDS)).encode()
         for action in ("fields", "samples"):
             for timeout in (None, 1, 120, 7200):
                 with self.subTest(action=action, timeout=timeout), TemporaryDirectory() as directory:
@@ -37,28 +38,29 @@ class RdpQueryLimitTests(unittest.TestCase):
                         argv += ["--query", "TISSUE=Lung", "--limit", "321"]
                     if timeout is not None:
                         argv += ["--timeout", str(timeout)]
-                    process = subprocess.CompletedProcess([], 0, stdout=b"raw\n", stderr=b"")
-                    with patch.object(self.query.shutil, "which", return_value="RDP-Tools"), patch.object(
-                        self.query.subprocess, "run", return_value=process,
-                    ) as run, patch.object(self.query.sys, "stderr", io.StringIO()):
+                    def response(url, deadline):
+                        return {"url": url, "status": 200,
+                                "body": fields if url == self.query.FIELDS_URL else b"[]\n"}
+                    with patch.object(self.query, "fetch", side_effect=response) as fetch, patch.object(
+                        self.query.sys, "stderr", io.StringIO(),
+                    ):
                         self.assertEqual(self.query.main(argv), 0)
-                    self.assertEqual(run.call_args.kwargs, {
-                        "stdout": subprocess.PIPE, "stderr": subprocess.PIPE,
-                        "timeout": timeout, "check": False,
-                    })
-                    self.assertEqual(output.read_bytes(), b"raw\n")
+                    self.assertTrue(all(call.args[1] == timeout for call in fetch.call_args_list))
+                    self.assertEqual(fetch.call_count, 2 if action == "samples" else 1)
+                    self.assertEqual(output.read_bytes(), b"[]\n" if action == "samples" else fields)
                     provenance = json.loads(output.with_name(output.name + ".provenance.json").read_text())
                     self.assertTrue(provenance["completed"])
                     self.assertEqual(provenance["timeout_seconds"], timeout)
                     self.assertEqual(provenance["coverage"], "unknown")
+                    self.assertFalse(provenance["pagination_verified"])
                     if action == "samples":
-                        self.assertEqual(run.call_args.args[0][-2:], ["--limit", "321"])
+                        self.assertIn("limit=321", fetch.call_args.args[0])
                         self.assertEqual(provenance["query_limit"], 321)
 
-    def test_default_upstream_single_query_limit_is_preserved(self) -> None:
+    def test_default_single_response_limit_is_preserved(self) -> None:
         args = self.query.make_parser().parse_args(["samples", "--query", "TISSUE=Lung"])
         self.assertIsNone(args.timeout)
-        self.assertEqual(self.query.build_cli_args(args)[-2:], ["--limit", "100"])
+        self.assertEqual(args.limit, 100)
 
     def test_timeout_requires_positive_integer_before_execution(self) -> None:
         for action in ("fields", "samples"):
@@ -67,7 +69,7 @@ class RdpQueryLimitTests(unittest.TestCase):
                 if action == "samples":
                     argv += ["--query", "TISSUE=Lung"]
                 with self.subTest(action=action, value=value), patch.object(
-                    self.query.subprocess, "run",
+                    self.query, "fetch",
                 ) as run, patch.object(self.query.sys, "stderr", io.StringIO()):
                     with self.assertRaises(SystemExit) as exc:
                         self.query.main(argv)
@@ -79,14 +81,14 @@ class RdpQueryLimitTests(unittest.TestCase):
             with self.subTest(timed_out=timed_out), TemporaryDirectory() as directory:
                 output = Path(directory) / "partial.txt"
                 partial = b"partial\x00stdout\n"
-                failure = subprocess.TimeoutExpired("RDP-Tools", 5, output=partial, stderr=b"details\n")
-                process = subprocess.CompletedProcess([], 7, stdout=partial, stderr=b"details\n")
-                with patch.object(self.query.shutil, "which", return_value="RDP-Tools"), patch.object(
-                    self.query.subprocess, "run", side_effect=failure if timed_out else None,
-                    return_value=process,
-                ), patch.object(self.query.sys, "stderr", io.TextIOWrapper(io.BytesIO())):
+                failure = self.query.APIError("timeout" if timed_out else "HTTP 503", url=self.query.FIELDS_URL,
+                                              body=partial, timed_out=timed_out,
+                                              status=None if timed_out else 503)
+                with patch.object(self.query, "fetch", side_effect=failure), patch.object(
+                    self.query.sys, "stderr", io.StringIO(),
+                ):
                     result = self.query.main(["fields", "--timeout", "5", "--output", str(output)])
-                self.assertEqual(result, 124 if timed_out else 7)
+                self.assertEqual(result, 124 if timed_out else 1)
                 self.assertEqual(output.read_bytes(), partial)
                 provenance = json.loads(output.with_name(output.name + ".provenance.json").read_text())
                 self.assertFalse(provenance["completed"])
@@ -97,10 +99,9 @@ class RdpQueryLimitTests(unittest.TestCase):
     def test_timeout_without_output_forwards_partial_stdout(self) -> None:
         stdout = io.TextIOWrapper(io.BytesIO())
         stderr = io.TextIOWrapper(io.BytesIO())
-        with patch.object(self.query.shutil, "which", return_value="RDP-Tools"), patch.object(
-            self.query.subprocess, "run",
-            side_effect=subprocess.TimeoutExpired("RDP-Tools", 5, output=b"partial\n"),
-        ), patch.object(self.query.sys, "stdout", stdout), patch.object(self.query.sys, "stderr", stderr):
+        with patch.object(self.query, "fetch", side_effect=self.query.APIError(
+            "timeout", url=self.query.FIELDS_URL, body=b"partial\n", timed_out=True,
+        )), patch.object(self.query.sys, "stdout", stdout), patch.object(self.query.sys, "stderr", stderr):
             self.assertEqual(self.query.main(["fields", "--timeout", "5"]), 124)
             self.assertEqual(stdout.buffer.getvalue(), b"partial\n")
 

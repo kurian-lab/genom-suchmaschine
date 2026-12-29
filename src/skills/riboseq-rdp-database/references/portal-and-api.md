@@ -1,6 +1,6 @@
 # RDP portal and API reference
 
-Checked against publicly accessible documentation on 2026-11-08. The portal's live `/home` endpoint returned HTTP 403 to this environment; direct REST endpoint paths and response schemas were **not** verified.
+Portal/UI notes were checked against public documentation on 2026-11-08. The direct metadata client passed small live Heart, nonexistent-tissue and invalid-field checks. These establish the observed field/filter behavior, not pagination, totals, biological relevance or downloader behavior. The client permits only the same-origin canonical `/api/samples` → `/api/samples/` redirect with an unchanged query; other redirects are rejected.
 
 ## What the site contains
 
@@ -17,22 +17,71 @@ RDP is the RiboSeq.Org Data Portal hosted by University College Cork. It indexes
 
 The official website also includes a **Download All Samples** tutorial describing a downloadable Bash script to orchestrate bulk downloads. Inspect such a script before running it.
 
-## Documented RDP-Tools CLI (recommended script path)
+## Direct metadata HTTP client
 
-Install: `python -m pip install RiboSeq-DP-Tools`
+`scripts/rdp_query.py` uses only the Python standard library. It replaces the
+`RDP-Tools` subprocess; no `RDP-Tools` executable or `RiboSeq-DP-Tools`
+installation is required.
 
-```bash
-RDP-Tools database sample-fields
-RDP-Tools database samples --query TISSUE=Lung
-RDP-Tools database samples --query TISSUE=Lung --fields TISSUE,CELL_LINE
-RDP-Tools database samples --query TISSUE=Lung --fields TISSUE,CELL_LINE --limit 100
+| Operation | Endpoint / contract |
+| --- | --- |
+| Discover fields | `https://rdp.ucc.ie/api/samples/fields/`; JSON list of strings including `ScientificName`, not `ORGANISM`. |
+| Query samples | `https://rdp.ucc.ie/api/samples`; send direct field parameters such as `?TISSUE=Heart`. |
+
+Prior live probes found `https://rdp.ucc.ie/api/samples?query=TISSUE=Heart`
+ignored the filter and returned unrelated rows. Direct `?TISSUE=Heart` worked;
+a direct impossible `TISSUE` value returned `[]`. Do not send the CLI's `--query`
+as an HTTP `query` parameter. No verified pagination or total-count contract is
+established by these observations.
+
+Every samples call fetches live fields and rejects unknown query/selected
+fields. Use `ScientificName=Homo sapiens`, not `ORGANISM=Homo sapiens`;
+`ORGANISM` is rejected with a `ScientificName` hint, never silently aliased.
+Default selected fields are
+`Run,SRAStudy,BioProject,TISSUE,CELL_LINE,ScientificName`. The filter column
+is included in effective fields even if omitted from `--fields`.
+Every returned row must contain that column with an exactly matching scalar
+value; missing, contradictory or non-scalar values fail validation. This is
+metadata equality checking, not biological-match verification.
+
+## Unchanged metadata CLI interface
+
+```text
+scripts/rdp_query.py fields [--timeout SECONDS] [--output PATH] [--force]
+scripts/rdp_query.py samples --query FIELD=VALUE [--fields A,B] [--limit N] [--timeout SECONDS] [--output PATH] [--force]
 ```
 
-`--limit` defaults to 100 according to published documentation. Discover available fields at runtime. The field examples above are documented and do not imply an exhaustive field list. The actual output format is version-dependent; the skill preserves stdout rather than claiming a JSON/CSV schema.
+Use the installed interface, for example:
 
-## REST API and MCP alternative
+```python
+run_skill("riboseq-rdp-database", "scripts/rdp_query.py", ["fields", "--output", "results/fields.json"])
+run_skill("riboseq-rdp-database", "scripts/rdp_query.py", ["samples", "--query", "ScientificName=Homo sapiens", "--output", "results/human.json"])
+```
 
-The 2025 RiboSeq.Org publication describes a REST API built with Django REST Framework; it serves JSON metadata and can expose file download links. However, this skill does not use unconfirmed REST paths. For direct integration, refer to the RDP source code and check live endpoint documentation first.
+One `FIELD=VALUE` filter per call. `--limit` defaults to 100, integer range
+1–1000000; this is a query cap, not a total. `--timeout` defaults to `None`
+(no deadline); positive seconds opt in without an arbitrary upper bound.
+`--force` permits output replacement.
+
+With `--output PATH`, samples preserve exact raw response bytes at `PATH`, the
+raw discovery body at `PATH.fields.json`, and completion/filter-validation/error/
+limit/coverage information at `PATH.provenance.json`. `fields` preserves its raw
+body and provenance only. Without `--output`, the raw main response body goes
+to stdout. Available raw bodies are preserved even on failure; validation never
+rewrites the body or silently drops contradictory rows. Network, protocol and
+validation errors return nonzero, including 124 for timeout. Failed artifacts
+are not completed sample results.
+
+`completed: true` means successful retrieval and applicable validation only.
+Coverage is always `unknown`, `pagination_verified` false: a short or empty
+response does not certify exhaustive retrieval or global coverage.
+
+## Separate MCP alternative
+
+The 2025 RiboSeq.Org publication describes a REST API built with Django REST
+Framework; it serves JSON metadata and can expose file download links. The
+metadata endpoints above do not enable raw data downloads in the app. The
+bundled standalone downloader and its safety requirements are unchanged.
 
 A separately published `RDP-MCP` package advertises the following tools:
 
@@ -43,7 +92,7 @@ A separately published `RDP-MCP` package advertises the following tools:
 - `get_file_links` (FASTA, BAM, forward/reverse BigWig and QC links)
 - `search_by_organism`
 
-The MCP package is not installed or automatically called by these scripts. Its own installation documentation should be checked for the currently supported client/server configuration.
+The MCP package is not installed or automatically called by these scripts. Its own installation documentation should be checked for the currently supported client/server configuration. Its advertised pagination/count tools do not verify a pagination or total-count contract for this direct metadata client.
 
 ## File format notes
 

@@ -1,7 +1,7 @@
 """Tests that never contact the live RDP website."""
 from __future__ import annotations
 
-import argparse
+import json
 import importlib.util
 import tempfile
 import unittest
@@ -22,19 +22,20 @@ d = load("rdp_download", "rdp_download.py")
 
 
 class QueryTests(unittest.TestCase):
-    def test_fields_args(self):
-        args = argparse.Namespace(action="fields")
-        self.assertEqual(q.build_cli_args(args), ["RDP-Tools", "database", "sample-fields"])
+    def test_fields_response(self):
+        self.assertEqual(q.decode_fields(b'["TISSUE", "ScientificName"]'), ["TISSUE", "ScientificName"])
+        self.assertIn("ScientificName", q.DEFAULT_FIELDS)
+        self.assertNotIn("ORGANISM", q.DEFAULT_FIELDS)
 
-    def test_samples_args_preserves_values_without_shell(self):
-        args = argparse.Namespace(action="samples", query="TISSUE=Brain tissue", fields="TISSUE,CELL_LINE", limit=100)
-        self.assertEqual(q.build_cli_args(args), ["RDP-Tools", "database", "samples",
-                                                 "--query", "TISSUE=Brain tissue",
-                                                 "--fields", "TISSUE,CELL_LINE", "--limit", "100"])
+    def test_samples_filter_preserves_values(self):
+        self.assertEqual(q.parse_query("TISSUE=Brain tissue"), ("TISSUE", "Brain tissue"))
+        raw = json.dumps([{"TISSUE": "Brain tissue", "CELL_LINE": ""}]).encode()
+        self.assertEqual(q.validate_samples(raw, "TISSUE", "Brain tissue", ["TISSUE", "CELL_LINE"], 100), 1)
 
     def test_invalid_query(self):
-        with self.assertRaises(ValueError):
-            q.build_cli_args(argparse.Namespace(action="samples", query="TISSUE=", fields=None, limit=100))
+        for query in ("TISSUE=", "TISSUE", "=Heart", "fields=Heart"):
+            with self.subTest(query=query), self.assertRaises(ValueError):
+                q.parse_query(query)
 
 
 class DownloadTests(unittest.TestCase):

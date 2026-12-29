@@ -41,6 +41,73 @@ class ReviewedReportTests(unittest.TestCase):
         self.assertIn("verification: **passed**", result)
         self.assertTrue(result.endswith("Report"))
 
+    def test_unexecuted_pubmed_warns_even_when_collection_and_verification_complete(self):
+        content = "All sources searched.\n\nRaw extraction stays unchanged."
+        issue = {
+            "id": "pubmed-1", "skill": "pubmed_database", "script": "scripts/pubmed_api.py",
+            "original_args": ["search_pubmed", "heart"], "status": "not_executed",
+            "error_code": "skill_not_loaded", "error": "Read SKILL.md", "retry_attempts": 0,
+        }
+        ledger = {"status": "partial", "issues": [issue], "unresolved": [issue],
+                  "recovered": 0, "file": "skill-execution.json"}
+        for status in ("passed", "not_applicable"):
+            with self.subTest(status=status):
+                result = reviewed_report(content, {"status": "complete"}, {"status": status}, ledger)
+                self.assertIn("Provisional report", result)
+                self.assertIn("**1 not executed**", result)
+                self.assertIn("**0 failed**", result)
+                self.assertIn("pubmed_database", result)
+                self.assertIn("scripts/pubmed_api.py", result)
+                self.assertIn("skill-execution.json", result)
+                self.assertIn("not evidence that an entire database was unsearched", result)
+                self.assertIn("Repository coverage cannot be inferred", result)
+                self.assertIn("not_executed", result)
+                self.assertNotIn("Collection: **partial**", result)
+                self.assertTrue(result.endswith(content))
+
+    def test_failed_retry_lists_each_affected_invocation_and_counts_by_status(self):
+        issues = [{
+            "id": f"issue-{number}", "skill": skill, "script": "scripts/query.py",
+            "original_args": ["heart"], "status": status, "error_code": "skill_execution_failed",
+            "error": "offline failure", "retry_attempts": retries,
+        } for number, (skill, status, retries) in enumerate([
+            ("pubmed_database", "failed", 1), ("geo-database", "not_executed", 0),
+            ("recovered-source", "recovered", 1),
+        ])]
+        result = reviewed_report("Report", {"status": "complete"}, {"status": "passed"}, {
+            "status": "partial", "issues": issues, "unresolved": issues[:2],
+            "recovered": 1, "file": "skill-execution.json",
+        })
+        self.assertIn("Provisional report", result)
+        self.assertIn("**1 not executed**", result)
+        self.assertIn("**1 failed**", result)
+        self.assertIn("pubmed_database", result)
+        self.assertIn("geo-database", result)
+        self.assertIn("**failed**; retry attempts: 1", result)
+        self.assertIn("skill_execution_failed", result)
+        self.assertNotIn("recovered-source", result)
+        self.assertTrue(result.endswith("Report"))
+
+    def test_historical_recovery_alone_adds_no_provisional_warning(self):
+        issue = {
+            "id": "pubmed-1", "skill": "pubmed_database", "script": "scripts/pubmed_api.py",
+            "original_args": ["search_pubmed", "heart"], "status": "recovered",
+            "error_code": None, "error": None, "retry_attempts": 1,
+        }
+        for status in ("passed", "not_applicable"):
+            with self.subTest(status=status):
+                result = reviewed_report("Raw report", {"status": "complete"}, {"status": status}, {
+                    "status": "complete", "issues": [issue], "unresolved": [],
+                    "recovered": 1, "file": "skill-execution.json",
+                })
+                self.assertEqual(result, "Raw report")
+        result = reviewed_report("Raw report", {"status": "complete"}, {
+            "status": "passed", "identity_only_verified": 1,
+        }, {"status": "complete", "issues": [issue], "unresolved": [], "recovered": 1,
+            "file": "skill-execution.json"})
+        self.assertIn("Identity checks only", result)
+        self.assertNotIn("Provisional", result)
+
     def test_successful_or_not_applicable_review_preserves_requested_format(self):
         for status in ("passed", "not_applicable"):
             with self.subTest(status=status):

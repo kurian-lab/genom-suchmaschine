@@ -14,6 +14,45 @@ from agents.verifier.verifier import Verifier
 from config import get_config_llm, get_verifier_config
 
 
+def _load_skill_execution(workspace: Path) -> dict | None:
+    """Read saved extraction gaps without relying on a fresh runtime's history."""
+    path = workspace / "skill-execution.json"
+    if path.is_symlink() or not path.resolve().is_relative_to(workspace):
+        raise RuntimeError("Skill execution ledger path escapes the workspace or uses a symlink")
+    if not path.exists():
+        return None
+    summary = json.loads(path.read_text(encoding="utf-8"))
+    invalid = "Invalid skill-execution.json summary"
+    if (not isinstance(summary, dict)
+            or not isinstance(summary.get("status"), str)
+            or summary["status"] not in {"untracked", "complete", "partial"}
+            or not isinstance(summary.get("issues"), list)
+            or not isinstance(summary.get("unresolved"), list)
+            or type(summary.get("recovered")) is not int or summary["recovered"] < 0
+            or summary.get("file") != "skill-execution.json"):
+        raise RuntimeError(invalid)
+    for issue in [*summary["issues"], *summary["unresolved"]]:
+        if (not isinstance(issue, dict)
+                or any(not isinstance(issue.get(key), str) or not issue[key].strip()
+                       for key in ("id", "skill", "script", "status"))
+                or issue["status"] not in {"not_executed", "failed", "recovered"}
+                or not isinstance(issue.get("original_args"), list)
+                or not all(isinstance(arg, str) for arg in issue["original_args"])
+                or type(issue.get("retry_attempts")) is not int or issue["retry_attempts"] < 0
+                or any(key not in issue or (issue[key] is not None and not isinstance(issue[key], str))
+                       for key in ("error_code", "error"))):
+            raise RuntimeError(invalid)
+    issues = summary["issues"]
+    unresolved = [issue for issue in issues if issue["status"] != "recovered"]
+    expected_status = "untracked" if not issues else ("partial" if unresolved else "complete")
+    if (len({issue["id"] for issue in issues}) != len(issues)
+            or summary["unresolved"] != unresolved
+            or summary["recovered"] != len(issues) - len(unresolved)
+            or summary["status"] != expected_status):
+        raise RuntimeError(invalid)
+    return summary
+
+
 def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--workspace", required=True, type=Path,
@@ -58,6 +97,8 @@ def main(argv: list[str] | None = None) -> None:
                 task = manifest["task"]
         if task is None:
             task = "Verify each extracted dataset against its official source."
+        skill_execution = _load_skill_execution(workspace)
+        unresolved = skill_execution["unresolved"] if skill_execution else []
         runtime = ToolRuntime(workspace=workspace)
 
         coverage = runtime.coverage_summary()
@@ -77,6 +118,8 @@ def main(argv: list[str] | None = None) -> None:
             progress.report()
             status["source_verification"] = summary
             status["source_verification_complete"] = summary.get("all_verified", False)
+            if skill_execution is not None:
+                status["skill_execution"] = skill_execution
             if summary["status"] in {"partial", "failed", "interrupted"}:
                 status["status"] = "partial"
                 status["reason"] = (
@@ -85,7 +128,16 @@ def main(argv: list[str] | None = None) -> None:
                     + (summary.get("reason") or "Unsupported or unchecked claims remain.")
                 )
             elif summary["status"] in {"passed", "not_applicable"}:
-                if status.get("collection_complete"):
+                if unresolved:
+                    status["status"] = "partial"
+                    status["reason"] = (
+                        f"{len(unresolved)} extraction skill invocation(s) remain unresolved; "
+                        "inspect skill-execution.json. Successful source verification does not resolve "
+                        "these extraction gaps."
+                    )
+                    if status.get("collection_complete") is False:
+                        status["reason"] += " Collection completeness remains unconfirmed; inspect coverage.json."
+                elif status.get("collection_complete"):
                     status["status"] = status.get("execution_status", "report_returned")
                     status["reason"] = None
                 elif status.get("collection_complete") is False:
@@ -108,7 +160,7 @@ def main(argv: list[str] | None = None) -> None:
         if directory:
             reviewed_path = f"{directory}/reviewed-report.md"
             Verifier._confined(workspace, reviewed_path)
-            runtime._save(reviewed_path, reviewed_report(draft, coverage, summary))
+            runtime._save(reviewed_path, reviewed_report(draft, coverage, summary, skill_execution))
             status["reviewed_response_file"] = reviewed_path
             runtime._save("status.json", json.dumps(status, indent=2))
     except (RuntimeError, OSError, ValueError, OpenAIError) as exc:

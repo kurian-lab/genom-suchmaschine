@@ -8,13 +8,14 @@ import csv
 import json
 import os
 import re
-import shutil
+
 import signal
 import sys
 import uuid
 from datetime import datetime, timezone
 from importlib.resources import files
 from pathlib import Path
+from typing import Any
 
 from agents.sucher.coverage import CoverageLedger
 from agents.sucher.discovery import record_skill_discoveries, record_web_discoveries
@@ -29,7 +30,7 @@ SKILLS = {
     "ncbi_sequence_fetch": "NCBI sequences, accessions, Entrez searches and cross-links.",
     "ngdc_omix_database": "NGDC OMIX public metadata and access-request drafts.",
     "pubmed_database": "PubMed search, abstracts, summaries and biological data links.",
-    "riboseq-rdp-database": "RiboSeq.Org Data Portal metadata through RDP-Tools.",
+    "riboseq-rdp-database": "RiboSeq.Org metadata API with validated filters and ScientificName fields.",
     "seqout-database": "Cross-archive sequencing discovery and batched accession enrichment.",
 }
 SCRIPTS = {
@@ -51,7 +52,17 @@ PUBMED_FUNCTIONS = {
     "fetch_database_summary",
 }
 PREVIEW_CHARS = 12_000
+PUBMED_USAGE = ["results/file.json", "search_pubmed", "QUERY", "--max_results", "N"]
 
+
+class RecoverableSkillError(ValueError):
+    """A rejected invocation that can be corrected after reading instructions."""
+
+    def __init__(self, error: str, error_code: str, *, usage_hint: list[str] | None = None):
+        super().__init__(error)
+        self.error_code = error_code
+        self.usage_hint = usage_hint
+        self.recovery: dict = {}
 
 
 def _tool(name: str, description: str, properties: dict, required: list[str]) -> dict:
@@ -71,10 +82,11 @@ TOOLS = [
         "path": {"type": "string", "description": "Skill-relative path; default SKILL.md."},
         "offset": {"type": "integer", "minimum": 0},
     }, ["skill"]),
-    _tool("run_skill", "Execute an allowlisted skill Python client, not shell code. Runs in a fresh directory; use relative results/ outputs. Returns cached files and bounded stdout/stderr. Read SKILL.md and script --help first. Raw downloads are disabled.", {
+    _tool("run_skill", "Execute an allowlisted skill Python client, not shell code. Runs in a fresh directory; use relative results/ outputs. Returns cached files and bounded stdout/stderr. Read SKILL.md and documented help first. PubMed uses [results/file.json, FUNCTION, ...], not --help. On recoverable rejection, read the supplied instructions and retry once with retry_of. Raw downloads are disabled.", {
         "skill": {"type": "string", "enum": list(SKILLS)},
         "script": {"type": "string", "description": "e.g. scripts/seqout.py"},
         "args": {"type": "array", "items": {"type": "string"}},
+        "retry_of": {"type": "string", "description": "Recovery issue ID for one explicit corrected, non-help retry of the SAME skill/script. Read its SKILL.md first; arguments may change."},
     }, ["skill", "script", "args"]),
     _tool("web_search", "Search the public web (Brave if configured, otherwise DuckDuckGo). Snippets are leads, not verified evidence.", {
         "query": {"type": "string"}, "max_results": {"type": "integer", "minimum": 1, "maximum": 20},
@@ -130,6 +142,7 @@ class ToolRuntime:
         self.progress_coverage: dict = {}
         self.on_progress = None
         self.active_progress_file: Path | None = None
+        self._skill_issues: list[dict] = []
 
     def export_progress(self) -> dict:
         if self.active_progress_file is None:
@@ -196,10 +209,18 @@ class ToolRuntime:
             schema = next((t["function"]["parameters"] for t in TOOLS if t["function"]["name"] == name), None)
             if schema is None:
                 raise ValueError(f"Unknown tool: {name}")
-            if set(args) - schema["properties"].keys() or set(schema["required"]) - args.keys():
-                raise ValueError("Unexpected or missing tool arguments")
-            for key, value in args.items():
-                _validate_value(value, schema["properties"][key], key)
+            try:
+                if set(args) - schema["properties"].keys() or set(schema["required"]) - args.keys():
+                    raise ValueError("Unexpected or missing tool arguments")
+                for key, value in args.items():
+                    _validate_value(value, schema["properties"][key], key)
+            except (ValueError, TypeError) as exc:
+                if name == "run_skill" and isinstance(args.get("retry_of"), str):
+                    issue = self._claim_skill_retry(args.get("skill"), args.get("script"),
+                                                    args.get("args"), args["retry_of"])
+                    if issue is not None:
+                        self._finish_skill_retry(issue, "not_executed", "skill_preflight_failed", str(exc))
+                raise
             if name == "check_coverage":
                 result = self.coverage_summary()
             elif name == "complete_collection":
@@ -221,6 +242,9 @@ class ToolRuntime:
             else:
                 result = self.read_result(**args)
             result = {"ok": True, **result}
+        except RecoverableSkillError as exc:
+            result = {"ok": False, "error": str(exc), "error_code": exc.error_code,
+                      "recovery": exc.recovery}
         except TimeoutError:
             result = {"ok": False, "error": "A configured execution deadline expired; inspect cached partial evidence"}
         except (ValueError, TypeError, OSError, RuntimeError, csv.Error, UnicodeError) as exc:
@@ -340,18 +364,178 @@ class ToolRuntime:
         return {"skill": skill, "path": path, "text": text[offset:end],
                 "next_offset": end if end < len(text) else None}
 
+    def _redact_skill_data(self, value: Any) -> Any:
+        # Redact strings before JSON encoding so quoted credentials stay matchable.
+        if isinstance(value, str):
+            return self._redact(value)
+        if isinstance(value, list):
+            return [self._redact_skill_data(item) for item in value]
+        if isinstance(value, dict):
+            return {key: self._redact_skill_data(item) for key, item in value.items()}
+        return value
+
+    def skill_execution_summary(self) -> dict:
+        """Recovery history, not a certificate of query coverage or result quality."""
+        issues = self._redact_skill_data(self._skill_issues)
+        unresolved = [issue for issue in issues if issue["status"] != "recovered"]
+        return {"status": "untracked" if not issues else ("partial" if unresolved else "complete"),
+                "issues": issues, "unresolved": unresolved,
+                "recovered": len(issues) - len(unresolved), "file": "skill-execution.json"}
+
+    def _persist_skill_issues(self) -> None:
+        if self._skill_issues:
+            # The summary is already redacted; a second pass over JSON could damage escapes.
+            summary = self.skill_execution_summary()
+            self.workspace.mkdir(parents=True, exist_ok=True)
+            (self.workspace / summary["file"]).write_text(
+                json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8",
+            )
+
+    def _new_skill_issue(self, skill: str, script: str, args: list[str], status: str,
+                         error_code: str, error: str, **details) -> dict:
+        issue = self._redact_skill_data({
+            "id": uuid.uuid4().hex, "skill": skill, "script": script,
+            "original_args": args, "status": status, "error_code": error_code,
+            "error": error, "original_error_code": error_code, "original_error": error,
+            "retry_attempts": 0, "retry_history": [], **details,
+        })
+        self._skill_issues.append(issue)
+        self._persist_skill_issues()
+        return issue
+
     @staticmethod
-    def _output_path(value: str, cwd: Path) -> None:
+    def _skill_recovery(issue: dict, usage_hint: list[str] | None = None) -> dict:
+        recovery = {
+            "issue_id": issue["id"], "skill": issue["skill"], "script": issue["script"],
+            "instruction_call": {"name": "read_skill", "arguments": {"skill": issue["skill"]}},
+            "retry_of": issue["id"], "retry_attempts": issue["retry_attempts"], "max_retries": 1,
+            "retry_allowed": issue["retry_attempts"] == 0 and issue["status"] != "recovered",
+        }
+        if usage_hint is not None:
+            recovery["usage_hint"] = usage_hint
+        return recovery
+
+    def _claim_skill_retry(self, skill: object, script: object, args: object, retry_of: object) -> dict | None:
+        if retry_of is None:
+            return None
+        if not isinstance(retry_of, str):
+            raise ValueError("retry_of must be a recovery issue ID string")
+        issue = next((issue for issue in self._skill_issues if issue["id"] == retry_of), None)
+        if issue is None:
+            raise ValueError("Unknown skill recovery issue ID")
+        if (skill, script) != (issue["skill"], issue["script"]):
+            raise ValueError("Recovery retry must use the same skill and script")
+        if issue["retry_attempts"] >= 1 or issue["status"] == "recovered":
+            raise ValueError("This skill recovery issue has already used its one explicit retry")
+        if isinstance(args, list) and (not args or args[0] == "help"
+                                       or any(arg in ("--help", "--hel", "--he", "--h", "-h", "--version") for arg in args)):
+            raise ValueError("Recovery retry must be substantive, not help-only")
+        # A same-target attempt consumes the budget even if subsequent preflight fails.
+        issue["retry_attempts"] += 1
+        issue["retry_history"].append(self._redact_skill_data({
+            "args": args, "status": "not_executed",
+        }))
+        self._persist_skill_issues()
+        return issue
+
+    def _finish_skill_retry(self, issue: dict, status: str, error_code: str | None,
+                            error: str | None, **details) -> None:
+        issue["status"] = status
+        if error is not None:
+            issue.update(self._redact_skill_data({"error_code": error_code, "error": error}))
+        issue["retry_history"][-1].update(self._redact_skill_data({
+            "status": status, "error_code": error_code, "error": error, **details,
+        }))
+        self._persist_skill_issues()
+
+    @staticmethod
+    def _output_path(value: str, cwd: Path, *, create_parent: bool = True) -> None:
         path = Path(value)
         if path.is_absolute() or ".." in path.parts or not path.parts or path.parts[0] != "results":
             raise ValueError("Output paths must be relative paths under results/")
         if not (cwd / path).resolve().is_relative_to(cwd.resolve()):
             raise ValueError("Output path escapes the skill working directory")
-        (cwd / path).parent.mkdir(parents=True, exist_ok=True)
+        if create_parent:
+            (cwd / path).parent.mkdir(parents=True, exist_ok=True)
 
-    async def run_skill(self, skill: str, script: str, args: list[str]) -> dict:
-        if skill not in self.loaded:
-            raise ValueError("Read this skill's SKILL.md before executing it")
+    async def run_skill(self, skill: str, script: str, args: list[str], retry_of: str | None = None) -> dict:
+        issue = self._claim_skill_retry(skill, script, args, retry_of)
+        execution = {"started": False}
+        try:
+            result = await self._run_skill(skill, script, args, execution)
+        except RecoverableSkillError as exc:
+            if issue is None:
+                issue = self._new_skill_issue(skill, script, args, "not_executed", exc.error_code, str(exc))
+            else:
+                self._finish_skill_retry(issue, "not_executed", exc.error_code, str(exc))
+            exc.recovery = self._skill_recovery(issue, exc.usage_hint)
+            raise
+        except asyncio.CancelledError:
+            if issue is not None:
+                self._finish_skill_retry(issue, "failed" if execution["started"] else "not_executed",
+                                         "skill_cancelled", "Skill recovery was cancelled; inspect any retained partial evidence")
+            raise
+        except (ValueError, TypeError, OSError, RuntimeError, csv.Error, UnicodeError) as exc:
+            if issue is not None:
+                self._finish_skill_retry(issue, "failed" if execution["started"] else "not_executed",
+                                         "skill_execution_failed" if execution["started"] else "skill_preflight_failed", str(exc))
+            raise
+        if issue is not None:
+            if not result["ok"]:
+                error_code = "skill_timeout" if result["timed_out"] else "skill_execution_failed"
+                self._finish_skill_retry(issue, "failed", error_code, result["error"],
+                                         exit_code=result["exit_code"], timed_out=result["timed_out"])
+                result.update(error_code=error_code, recovery=self._skill_recovery(issue))
+            else:
+                self._finish_skill_retry(issue, "recovered", None, None, exit_code=result["exit_code"])
+                result["retry_of"] = issue["id"]
+        return result
+
+    @staticmethod
+    def _validate_pubmed_arguments(args: list[str]) -> None:
+        if len(args) < 2 or args[1] not in PUBMED_FUNCTIONS:
+            raise RecoverableSkillError(
+                "PubMed expects [results/file.json, FUNCTION, ...]; read SKILL.md for function names",
+                "invalid_skill_arguments", usage_hint=PUBMED_USAGE,
+            )
+        if args[1] != "search_pubmed":
+            return
+        # Match the documented dispatcher's search parameters without importing the client.
+        positional, flags = [], {}
+        index = 2
+        while index < len(args):
+            arg = args[index]
+            if arg.startswith("--"):
+                if (arg not in {"--query", "--max_results", "--sort_by"} or index + 1 >= len(args)
+                        or args[index + 1].startswith("--")):
+                    raise RecoverableSkillError(
+                        "Invalid PubMed search flag; use --max_results N and read SKILL.md for arguments",
+                        "invalid_skill_arguments", usage_hint=PUBMED_USAGE,
+                    )
+                flags[arg[2:]] = args[index + 1]
+                index += 2
+            else:
+                positional.append(arg)
+                index += 1
+        values = {}
+        for name in ("query", "max_results", "sort_by"):
+            if name in flags:
+                values[name] = flags[name]
+            elif positional:
+                values[name] = positional.pop(0)
+        if not values.get("query", "").strip():
+            raise RecoverableSkillError("PubMed search_pubmed requires a nonempty QUERY; read SKILL.md for arguments",
+                                        "invalid_skill_arguments", usage_hint=PUBMED_USAGE)
+        try:
+            if "max_results" in values:
+                int(values["max_results"])
+        except ValueError:
+            raise RecoverableSkillError("PubMed --max_results requires an integer; read SKILL.md for arguments",
+                                        "invalid_skill_arguments", usage_hint=PUBMED_USAGE) from None
+
+    async def _run_skill(self, skill: str, script: str, args: list[str], execution: dict) -> dict:
+        if skill not in SKILLS:
+            raise ValueError("Unknown skill")
         if script not in [f"scripts/{s}" for s in SCRIPTS[skill]]:
             raise ValueError("Script is not enabled. Use list_skills for metadata entrypoints; ENA uses web_fetch")
         if not isinstance(args, list) or not all(isinstance(arg, str) and "\0" not in arg for arg in args):
@@ -378,11 +562,8 @@ class ToolRuntime:
             args = [*args, "--email", os.environ["USER_EMAIL"]]
         if any(arg.split("=", 1)[0] in {"--force", "--overwrite", "--download", "--supplementary"} for arg in args):
             raise ValueError("Overwrites and bulk downloads are disabled")
-        if skill == "pubmed_database" and (len(args) < 2 or args[1] not in PUBMED_FUNCTIONS):
-            raise ValueError("PubMed expects [results/file.json, FUNCTION, ...]; read SKILL.md for function names")
         call_dir = self.workspace / "runs" / uuid.uuid4().hex[:10]
-        call_dir.mkdir(parents=True)
-        (call_dir / "results").mkdir()
+        output_paths = []
         for index, arg in enumerate(args):
             flag, separator, value = arg.partition("=")
             if flag in {"--output", "-o", "--dir", "--output-dir"}:
@@ -390,14 +571,28 @@ class ToolRuntime:
                     if index + 1 >= len(args):
                         raise ValueError(f"Missing value for {flag}")
                     value = args[index + 1]
-                self._output_path(value, call_dir)
-        if skill == "pubmed_database":
-            self._output_path(args[0], call_dir)
-        if skill == "seqout-database" and "--help" not in args and not any(arg.partition("=")[0] == "--output" for arg in args):
-            args = [*args, "--output", "results/seqout_export.jsonl"]
+                self._output_path(value, call_dir, create_parent=False)
+                output_paths.append(value)
+        if skill == "pubmed_database" and args:
+            if (Path(args[0]).is_absolute() or ".." in Path(args[0]).parts
+                    or (len(args) >= 2 and args[1] in PUBMED_FUNCTIONS)):
+                self._output_path(args[0], call_dir, create_parent=False)
+                output_paths.append(args[0])
         script_path = (self.skills_root / skill / script).resolve()
         if not script_path.is_relative_to(self.skills_root / skill):
             raise ValueError("Script path escapes skill directory")
+        if skill not in self.loaded:
+            raise RecoverableSkillError("Read this skill's SKILL.md before executing it", "skill_not_loaded")
+        if skill == "pubmed_database":
+            self._validate_pubmed_arguments(args)
+        call_dir.mkdir(parents=True)
+        (call_dir / "results").mkdir()
+        for value in output_paths:
+            self._output_path(value, call_dir)
+        if skill == "seqout-database" and "--help" not in args and not any(arg.partition("=")[0] == "--output" for arg in args):
+            args = [*args, "--output", "results/seqout_export.jsonl"]
+        if skill == "riboseq-rdp-database" and "--help" not in args and not any(arg.partition("=")[0] == "--output" for arg in args):
+            args = [*args, "--output", "results/rdp_metadata.json"]
         env = {key: value for key, value in os.environ.items() if key in {
             "PATH", "LANG", "LC_ALL", "SSL_CERT_FILE", "SSL_CERT_DIR", "REQUESTS_CA_BUNDLE",
             "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "http_proxy", "https_proxy", "no_proxy",
@@ -412,8 +607,7 @@ class ToolRuntime:
             self.active_progress_file = call_dir / "progress.json"
             env["SUCHER_PROGRESS_FILE"] = str(self.active_progress_file)
         env["PATH"] = str(Path(sys.executable).parent) + os.pathsep + env.get("PATH", os.defpath)
-        if skill == "riboseq-rdp-database" and not shutil.which("RDP-Tools", path=env["PATH"]):
-            raise RuntimeError("RDP-Tools is not installed on PATH; install RiboSeq-DP-Tools in a separate environment and expose its executable")
+
         stdout_path, stderr_path = call_dir / "stdout.txt", call_dir / "stderr.txt"
         worker = Path(__file__).with_name("skill_worker.py")
         timed_out = False
@@ -423,6 +617,7 @@ class ToolRuntime:
                 cwd=call_dir, env=env, stdin=asyncio.subprocess.DEVNULL,
                 stdout=stdout, stderr=stderr, start_new_session=True,
             )
+            execution["started"] = True
             try:
                 if self.skill_timeout is None:
                     await process.wait()

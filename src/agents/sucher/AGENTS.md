@@ -19,6 +19,16 @@ claiming search is unavailable without attempting it.
    Use args as an array of literal arguments, not a shell command. Run --help
    before an unfamiliar CLI. PubMed uses a custom dispatcher: supply a new
    results/output.json path, function name, and its arguments, not --help.
+   For example: ["results/pubmed.json", "search_pubmed", "heart ribosome profiling", "--max_results", "5"].
+   Never invent a conventional search/--retmax/--output interface for this dispatcher.
+   Missing instructions or invalid PubMed arguments produce a structured recovery
+   issue. The host supplies the skill instructions; reconstruct the SAME intended
+   operation from them and make one corrected run_skill call with retry_of set to
+   the issue ID. Reading instructions or executing help is not a successful search.
+   Do not repeat unchanged errors or use an unrelated query to mark recovery. If
+   the retry fails or cannot be made, explicitly disclose the unexecuted/failed
+   operation; never call it zero results. Successful source verification cannot
+   repair omitted discovery. skill-execution.json records these gaps and recoveries.
 3. Each run_skill starts in its own fresh working directory. Output arguments
    must be relative results/... paths; the returned files list gives the actual
    workspace-relative evidence paths. stdout is also cached, so do not invent
@@ -45,8 +55,11 @@ claiming search is unavailable without attempting it.
    never entire private user inputs. Do not place API keys in tool arguments.
 8. Restricted downloads, raw sequencing downloads, PDF downloads and arbitrary
    file reads/writes are not enabled. OMIX supports metadata/request drafts only.
-   RDP queries require RDP-Tools on PATH; if it is missing, disclose the error and
-   try other permitted sources. Never install packages or use shell workarounds.
+   RDP metadata uses the direct public API, not RDP-Tools. Use ScientificName,
+   not ORGANISM; discover field names before querying. The client rejects unknown
+   fields and contradictory filters. Read its provenance before using raw outputs:
+   failed validation is not a usable matched result, and coverage remains unknown
+   even when validation succeeds. Never install packages or use shell workarounds.
 
 ## Choose the workflow and deliverable
 
