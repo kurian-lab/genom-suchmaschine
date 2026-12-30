@@ -619,10 +619,10 @@ class InputToolDispatchTests(unittest.IsolatedAsyncioTestCase):
         self.manager.set_active_batch(self.first["batch_id"])
         first, second = self.first["row_ids"]
         invalid_rows = [
-            ({"row_id": second, "status": "completed"}, "requires row_id, status and result"),
-            (self.submission(second, values={"id": "replacement"}), "Unknown submission fields"),
-            (self.submission(second, status="verified"), "status must be"),
-            (self.submission(second, result="not an object"), "result must be a JSON object"),
+            ({"row_id": second, "status": "completed"}, "rows[1].result is required"),
+            (self.submission(second, values={"id": "replacement"}), "rows[1].values is not allowed"),
+            (self.submission(second, status="verified"), "Unsupported rows[1].status"),
+            (self.submission(second, result="not an object"), "rows[1].result must be of type object"),
             (self.submission(second, evidence_files=["missing.txt"]), "existing regular file"),
             (self.submission(second, result={"score": float("nan")}), "finite JSON-serializable"),
             (self.submission(first), "Duplicate row submission"),

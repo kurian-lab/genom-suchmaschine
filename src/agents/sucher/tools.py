@@ -4,11 +4,10 @@ from __future__ import annotations
 
 import asyncio
 import csv
-
+import io
 import json
 import os
 import re
-
 import signal
 import sys
 import uuid
@@ -16,9 +15,11 @@ from datetime import datetime, timezone
 from importlib.resources import files
 from pathlib import Path
 from typing import Any
+from urllib.parse import parse_qs, urlsplit
 
 from agents.sucher.coverage import CoverageLedger
 from agents.sucher.discovery import record_skill_discoveries, record_web_discoveries
+from agents.sucher.evidence import EvidenceCache, sha256, web_key
 from agents.sucher.inputs import TabularInputs
 from agents.sucher.web import web_fetch, web_search
 
@@ -53,6 +54,7 @@ PUBMED_FUNCTIONS = {
     "fetch_database_summary",
 }
 PREVIEW_CHARS = 12_000
+WEB_PREVIEW_CHARS = 2_000
 PUBMED_USAGE = ["results/file.json", "search_pubmed", "QUERY", "--max_results", "N"]
 
 
@@ -109,10 +111,25 @@ TOOLS = [
     _tool("web_search", "Search the public web (Brave if configured, otherwise DuckDuckGo). Snippets are leads, not verified evidence.", {
         "query": {"type": "string"}, "max_results": {"type": "integer", "minimum": 1, "maximum": 20},
     }, ["query"]),
-    _tool("web_fetch", "Fetch a public HTTPS source or structured API; use params for API query parameters. Saves source evidence and returns compact text. Follow repository skills and access restrictions.", {
+    _tool("web_fetch", "Fetch a public HTTPS source or structured API; use params for API query parameters. Reuses complete run-cached evidence across batches. Returns a 2000-character preview, NOT all evidence; use evidence_file/read_result or extract_evidence. Follow repository skills and access restrictions.", {
         "url": {"type": "string"},
         "params": {"type": "object", "additionalProperties": {"type": "string"}},
     }, ["url"]),
+    _tool("lookup_evidence", "Find complete cached web evidence by literal study/sample/run accession or other source text. Local only; matches are leads, not verified identities. Invalid evidence is excluded and counted.", {
+        "contains": {"type": "string", "minLength": 1},
+        "offset": {"type": "integer", "minimum": 0},
+        "limit": {"type": "integer", "minimum": 1, "maximum": 20},
+    }, ["contains"]),
+    _tool("extract_evidence", "Mechanically extract cached complete web JSON/XML, parsed once per run. No source/pairing verdicts. Dotted records_path selects a record/list; fields project dotted keys; contains filters before projection. XML keeps root/tag names, repeated children become lists, attributes use @name and text uses #text. Budgeted whole records only; follow next_offset or read_result if a record cannot fit. Includes origin, hashes and full evidence links.", {
+        "path": {"type": "string"},
+        "format": {"type": "string", "enum": ["auto", "json", "xml"]},
+        "records_path": {"type": "string"},
+        "fields": {"type": "array", "items": {"type": "string"}},
+        "contains": {"type": "string"},
+        "offset": {"type": "integer", "minimum": 0},
+        "limit": {"type": "integer", "minimum": 1, "maximum": 20},
+        "characters": {"type": "integer", "minimum": 2, "maximum": 8000},
+    }, ["path"]),
     _tool("read_result", "Read cached evidence. JSON/JSONL/CSV support projection by dotted fields and case-insensitive contains filtering; text supports character offset. Never execute code for parsing.", {
         "path": {"type": "string", "description": "Workspace-relative path returned by a tool."},
         "format": {"type": "string", "enum": ["auto", "text", "json", "jsonl", "csv"]},
@@ -128,20 +145,34 @@ TOOLS = [
 
 
 def _validate_value(value: object, schema: dict, name: str) -> None:
-    types = {"string": str, "integer": int, "array": list, "object": dict}
+    types = {"string": str, "integer": int, "array": list, "object": dict,
+             "boolean": bool, "number": (int, float), "null": type(None)}
     expected = types.get(str(schema.get("type", "")))
-    if expected and (not isinstance(value, expected) or (expected is int and isinstance(value, bool))):
+    if expected and (not isinstance(value, expected) or (schema.get("type") in {"integer", "number"} and isinstance(value, bool))):
         raise ValueError(f"{name} must be of type {schema['type']}")
     if "enum" in schema and value not in schema["enum"]:
         raise ValueError(f"Unsupported {name}")
     if isinstance(value, int) and (value < schema.get("minimum", value) or value > schema.get("maximum", value)):
         raise ValueError(f"{name} is outside the allowed range")
+    if isinstance(value, str) and len(value) < schema.get("minLength", 0):
+        raise ValueError(f"{name} must not be empty")
     if isinstance(value, list):
-        for item in value:
-            _validate_value(item, schema.get("items", {}), name)
-    if isinstance(value, dict) and isinstance(schema.get("additionalProperties"), dict):
-        for item in value.values():
-            _validate_value(item, schema["additionalProperties"], name)
+        for index, item in enumerate(value):
+            _validate_value(item, schema.get("items", {}), f"{name}[{index}]")
+    if isinstance(value, dict):
+        properties = schema.get("properties", {})
+        prefix = f"{name}." if name else ""
+        for key in schema.get("required", []):
+            if key not in value:
+                raise ValueError(f"{prefix}{key} is required")
+        additional = schema.get("additionalProperties", True)
+        for key, item in value.items():
+            if key in properties:
+                _validate_value(item, properties[key], f"{prefix}{key}")
+            elif additional is False:
+                raise ValueError(f"{prefix}{key} is not allowed")
+            elif isinstance(additional, dict):
+                _validate_value(item, additional, f"{prefix}{key}")
 
 
 class ToolRuntime:
@@ -165,6 +196,10 @@ class ToolRuntime:
         self._skill_issues: list[dict] = []
         self.inputs: TabularInputs | None = None
         self._input_deliveries: dict[str, dict] = {}
+        self._evidence_cache = EvidenceCache(self.workspace)
+        self._rdp_cache: dict[str, dict] = {}
+        self._rdp_cache_hits = 0
+        self._rdp_cache_invalidations = 0
 
     def export_progress(self) -> dict:
         if self.active_progress_file is None:
@@ -226,6 +261,14 @@ class ToolRuntime:
                     delivery["delivered"].add(row_id)
 
     def _validate_input_delivery(self, batch_id: str, rows: list[dict]) -> None:
+        if self.inputs is not None:
+            batch = next((batch for batch in self.inputs.iter_batches() if batch["batch_id"] == batch_id), None)
+            if batch is None:
+                raise ValueError(f"Unknown batch: {batch_id!r}")
+            allowed = set(batch["row_ids"])
+            for index, row in enumerate(rows):
+                if row["row_id"] not in allowed:
+                    raise ValueError(f"Unknown or cross-batch row ID at rows[{index}].row_id: {row['row_id']!r}")
         delivery = self._input_deliveries.get(batch_id)
         if delivery is None:
             return
@@ -290,9 +333,10 @@ class ToolRuntime:
                 self.on_progress()
 
     async def _execute(self, name: str, arguments: str) -> str:
+        args: dict = {}
         try:
             if len(arguments) > 32_000:
-                raise ValueError("Tool arguments exceed 32000 characters")
+                raise ValueError("Tool arguments exceed 32000 characters; split submit_input_rows into smaller calls under 32000 characters" if name == "submit_input_rows" else "Tool arguments exceed 32000 characters")
             args = json.loads(arguments)
             if not isinstance(args, dict):
                 raise ValueError("Tool arguments must be a JSON object")
@@ -300,10 +344,7 @@ class ToolRuntime:
             if schema is None:
                 raise ValueError(f"Unknown tool: {name}")
             try:
-                if set(args) - schema["properties"].keys() or set(schema["required"]) - args.keys():
-                    raise ValueError("Unexpected or missing tool arguments")
-                for key, value in args.items():
-                    _validate_value(value, schema["properties"][key], key)
+                _validate_value(args, schema, "")
             except (ValueError, TypeError) as exc:
                 if name == "run_skill" and isinstance(args.get("retry_of"), str):
                     issue = self._claim_skill_retry(args.get("skill"), args.get("script"),
@@ -332,8 +373,14 @@ class ToolRuntime:
                 result = self.read_skill(**args)
             elif name == "run_skill":
                 result = await self.run_skill(**args)
-            elif name in {"web_search", "web_fetch"}:
-                result = await (web_search(**args) if name == "web_search" else web_fetch(**args))
+            elif name == "web_fetch":
+                result = await self._fetch_evidence(**args)
+            elif name == "lookup_evidence":
+                result = self._evidence_cache.lookup(**args)
+            elif name == "extract_evidence":
+                result = self._evidence_cache.extract(**args)
+            elif name == "web_search":
+                result = await web_search(**args)
                 result = json.loads(self._redact(json.dumps(result, ensure_ascii=False)))
                 evidence = self._save(f"{name}_{uuid.uuid4().hex[:10]}.json", json.dumps(result, ensure_ascii=False))
                 record_web_discoveries(self.workspace, result, evidence, name)
@@ -360,6 +407,56 @@ class ToolRuntime:
         with (self.workspace / "tools.jsonl").open("a", encoding="utf-8") as log:
             log.write(self._redact(json.dumps({"tool": name, "arguments": arguments, "result": serialized})) + "\n")
         return serialized
+
+    def metadata_cache_summary(self) -> dict:
+        """Optional parent status hook; contains no URLs, query text or credentials."""
+        return {**self._evidence_cache.summary(), "rdp_entries": len(self._rdp_cache),
+                "rdp_hits": self._rdp_cache_hits, "rdp_invalidations": self._rdp_cache_invalidations}
+
+    async def _fetch_evidence(self, url: str, params: dict[str, str] | None = None) -> dict:
+        self._evidence_cache.check_workspace()
+        key = web_key(url, params)
+        cached = self._evidence_cache.get_web(key)
+        if cached is not None:
+            entry, source = cached
+            evidence = entry.path
+            provenance = self._evidence_cache.provenance(entry)
+        else:
+            # Keep the fetcher's defaults and mock/API calling convention intact.
+            source = await (web_fetch(url=url) if params is None else web_fetch(url=url, params=params))
+            source = self._redact_skill_data(source)
+            evidence = self._evidence_cache.save(f"web_fetch_{uuid.uuid4().hex}.json", json.dumps(source, ensure_ascii=False))
+            origin = self._redact_skill_data({"url": source.get("url", url), "requested_url": url,
+                                             "params": params, "retrieved_utc": datetime.now(timezone.utc).isoformat()})
+            content = source.get("content")
+            source_digest = sha256((content if isinstance(content, str) else "").encode("utf-8"))
+            provenance_file = self._evidence_cache.save(evidence + ".provenance.json", json.dumps({
+                "tool": "web_fetch", "origin": origin, "evidence_file": evidence,
+                "evidence_sha256": sha256(self._evidence_cache.read(evidence)),
+                "source_sha256": source_digest,
+                "hash_scope": "Saved redacted decoded content, not original HTTP wire bytes",
+            }, ensure_ascii=False))
+            provenance = {"evidence_file": evidence, "provenance_file": provenance_file,
+                          "source_sha256": source_digest}
+            if (source.get("ok", True) and not source.get("error")
+                    and type(source.get("status")) is int and 200 <= source["status"] < 300
+                    and source["status"] != 206 and isinstance(source.get("content"), str)
+                    and not source.get("partial") and not source.get("content_truncated")):
+                entry = self._evidence_cache.register(evidence, provenance_file, origin, source_digest)
+                self._evidence_cache.web[key] = evidence
+                provenance = self._evidence_cache.provenance(entry)
+            record_web_discoveries(self.workspace, source, evidence, "web_fetch")
+        result = {key: value for key, value in source.items() if key != "content"}
+        text = source.get("text", source.get("content", ""))
+        preview_truncated = len(text) > WEB_PREVIEW_CHARS or bool(source.get("text_truncated"))
+        source_partial = bool(source.get("partial") or source.get("content_truncated") or source.get("status") == 206)
+        # Do not mutate the cached source to describe a smaller presentation.
+        result.update(provenance, cache_hit=cached is not None, text=text[:WEB_PREVIEW_CHARS],
+                      preview_truncated=preview_truncated, source_partial=source_partial,
+                      partial=source_partial, content_truncated=source_partial,
+                      text_truncated=preview_truncated,
+                      truncated=source_partial or preview_truncated or bool(source.get("truncated")))
+        return result
 
     @staticmethod
     def _argument_value(args: list[str], flag: str) -> str | None:
@@ -635,6 +732,128 @@ class ToolRuntime:
             raise RecoverableSkillError("PubMed --max_results requires an integer; read SKILL.md for arguments",
                                         "invalid_skill_arguments", usage_hint=PUBMED_USAGE) from None
 
+    def _rdp_cache_key(self, skill: str, script_path: Path, args: list[str]) -> str | None:
+        """Only the audited RDP read-only CLI grammar; unknown flags never hit."""
+        if skill != "riboseq-rdp-database" or not args or args[0] not in {"fields", "samples"}:
+            return None
+        flags = {}
+        index = 1
+        while index < len(args):
+            flag, equal, value = args[index].partition("=")
+            allowed = {"--output", "--timeout"} | ({"--query", "--fields", "--limit"} if args[0] == "samples" else set())
+            if flag not in allowed or flag in flags:
+                return None
+            if not equal:
+                index += 1
+                if index >= len(args) or args[index].startswith("--"):
+                    return None
+                value = args[index]
+            flags[flag] = value
+            index += 1
+        try:
+            if any(not value for value in flags.values()):
+                return None
+            if "--timeout" in flags and int(flags["--timeout"]) < 1:
+                return None
+            if args[0] == "samples":
+                query = flags.get("--query", "")
+                field, separator, value = query.partition("=")
+                if (not separator or not field.strip() or not value.strip()
+                        or field.strip() in {"query", "fields", "limit", "offset", "page", "per_page", "format", "ordering", "search"}
+                        or not 1 <= int(flags.get("--limit", "100")) <= 1_000_000
+                        or ("--fields" in flags and not all(item.strip() for item in flags["--fields"].split(",")))):
+                    return None
+            # Output is an artifact location, not a query parameter. Keep all
+            # other values exact, including timeout, field order and whitespace.
+            flags.pop("--output", None)
+            return sha256(json.dumps([str(script_path), sha256(script_path.read_bytes()), args[0],
+                                      sorted(flags.items())], ensure_ascii=False).encode("utf-8"))
+        except (ValueError, OSError):
+            return None
+
+    def _rdp_cache_get(self, key: str, args: list[str]) -> dict | None:
+        cached = self._rdp_cache.get(key)
+        if cached is None:
+            return None
+        try:
+            # Every artifact belongs to the same registered evidence group.
+            # This also rejects tombstoned groups if their bytes were restored.
+            path = next(iter(cached["digests"]))
+            if self._evidence_cache.read_registered(path) is None:
+                raise ValueError("Unregistered RDP evidence")
+        except (ValueError, OSError, RuntimeError):
+            self._rdp_cache.pop(key, None)
+            self._rdp_cache_invalidations += 1
+            return None
+        self._rdp_cache_hits += 1
+        result = json.loads(cached["result"])
+        result.update(cache_hit=True, requested_args=args,
+                      cache_note="Reused original successful metadata artifacts; requested output path is not materialized. "
+                                 "Original effective_args, retrieval provenance and discovery links are retained; coverage remains untracked.")
+        return result
+
+    def _rdp_cache_put(self, key: str, args: list[str], result: dict) -> None:
+        if not result["ok"] or result["files_truncated"]:
+            return
+        output = self._argument_value(args, "--output")
+        if not output:
+            return
+        path = str(Path(result["working_directory"]) / output)
+        try:
+            raw = self._evidence_cache.read(path)
+            provenance = json.loads(self._evidence_cache.read(path + ".provenance.json"))
+            action = args[0]
+            timeout_arg = self._argument_value(args, "--timeout")
+            timeout = int(timeout_arg) if timeout_arg is not None else None
+            query = self._argument_value(args, "--query")
+            if (provenance.get("completed") is not True or provenance.get("returncode") != 0
+                    or provenance.get("fields_validated") is not True or provenance.get("error")
+                    or provenance.get("timed_out") or provenance.get("action") != action
+                    or provenance.get("stdout_bytes") != len(raw)
+                    or provenance.get("query") != query
+                    or provenance.get("timeout_seconds") != timeout):
+                return
+            requests = provenance.get("requests", [])
+            if (len(requests) != (2 if action == "samples" else 1)
+                    or any(request.get("status") != 200 for request in requests)
+                    or requests[0].get("url") != "https://rdp.ucc.ie/api/samples/fields/"):
+                return
+            rows = json.loads(raw)
+            available = json.loads(self._evidence_cache.read(path + ".fields.json")) if action == "samples" else rows
+            if (not isinstance(available, list) or not available
+                    or not all(isinstance(field, str) and field.strip() for field in available)
+                    or len(set(available)) != len(available)):
+                return
+            if action == "samples":
+                if query is None:
+                    return
+                fields_arg = self._argument_value(args, "--fields")
+                fields = list(dict.fromkeys(item.strip() for item in fields_arg.split(","))) if fields_arg is not None else [
+                    "Run", "SRAStudy", "BioProject", "TISSUE", "CELL_LINE", "ScientificName"]
+                field, value = query.split("=", 1)
+                field = field.strip()
+                effective = list(dict.fromkeys([*fields, field]))
+                limit = int(self._argument_value(args, "--limit") or "100")
+                if (provenance.get("filter_validation") != "passed" or provenance.get("query_limit") != limit
+                        or provenance.get("requested_fields") != fields or provenance.get("effective_fields") != effective
+                        or not isinstance(rows, list) or len(rows) > limit
+                        or provenance.get("response_rows") != len(rows)
+                        or not all(name in available for name in effective)
+                        or any(not isinstance(row, dict) or not all(name in row for name in effective)
+                               or not isinstance(row.get(field), (str, int, float, bool))
+                               or str(row[field]) != value for row in rows)):
+                    return
+                request = urlsplit(requests[1].get("url", ""))
+                if (request.scheme != "https" or request.netloc != "rdp.ucc.ie"
+                        or request.path not in {"/api/samples", "/api/samples/"}
+                        or parse_qs(request.query) != {field: [value], "fields": [",".join(effective)], "limit": [str(limit)]}):
+                    return
+            digests = {name: sha256(self._evidence_cache.read(name)) for name in result["files"]}
+            self._evidence_cache.register_artifacts(digests)
+        except (ValueError, TypeError, OSError, RuntimeError, KeyError, AttributeError):
+            return
+        self._rdp_cache[key] = {"result": json.dumps(result, ensure_ascii=False), "digests": digests}
+
     async def _run_skill(self, skill: str, script: str, args: list[str], execution: dict) -> dict:
         if skill not in SKILLS:
             raise ValueError("Unknown skill")
@@ -687,14 +906,19 @@ class ToolRuntime:
             raise RecoverableSkillError("Read this skill's SKILL.md before executing it", "skill_not_loaded")
         if skill == "pubmed_database":
             self._validate_pubmed_arguments(args)
-        call_dir.mkdir(parents=True)
-        (call_dir / "results").mkdir()
-        for value in output_paths:
-            self._output_path(value, call_dir)
         if skill == "seqout-database" and "--help" not in args and not any(arg.partition("=")[0] == "--output" for arg in args):
             args = [*args, "--output", "results/seqout_export.jsonl"]
         if skill == "riboseq-rdp-database" and "--help" not in args and not any(arg.partition("=")[0] == "--output" for arg in args):
             args = [*args, "--output", "results/rdp_metadata.json"]
+        cache_key = self._rdp_cache_key(skill, script_path, args)
+        if cache_key is not None:
+            cached = self._rdp_cache_get(cache_key, args)
+            if cached is not None:
+                return cached
+        call_dir.mkdir(parents=True)
+        (call_dir / "results").mkdir()
+        for value in output_paths:
+            self._output_path(value, call_dir)
         env = {key: value for key, value in os.environ.items() if key in {
             "PATH", "LANG", "LC_ALL", "SSL_CERT_FILE", "SSL_CERT_DIR", "REQUESTS_CA_BUNDLE",
             "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "http_proxy", "https_proxy", "no_proxy",
@@ -745,7 +969,7 @@ class ToolRuntime:
         artifact_paths = [p for p in call_dir.rglob("*") if p.is_file()]
         record_skill_discoveries(self.workspace, skill, script, args, artifact_paths)
         artifacts = [str(p.relative_to(self.workspace)) for p in artifact_paths]
-        return {"ok": process.returncode == 0 and not timed_out,
+        result = {"ok": process.returncode == 0 and not timed_out,
                 "exit_code": process.returncode, "succeeded": process.returncode == 0 and not timed_out,
                 "timed_out": timed_out,
                 "error": f"Skill exceeded the configured {self.skill_timeout:g}s deadline; partial evidence retained" if timed_out else ("Skill exited with an error; inspect stderr" if process.returncode else None),
@@ -759,16 +983,32 @@ class ToolRuntime:
                 "coverage": self.coverage_summary() if skill == "seqout-database" else {
                     "status": "untracked", "reason": "This client's query exhaustion is not certified; successful exit is not exhaustive coverage",
                 }}
+        if cache_key is not None:
+            self._rdp_cache_put(cache_key, args, result)
+            result["cache_hit"] = False
+        return result
 
     def read_result(self, path: str, format: str = "auto", offset: int = 0,
                     limit: int = 10, fields: list[str] | None = None, contains: str = "",
                     records_path: str = "", characters: int = 10_000) -> dict:
         resource = self.workspace / path
-        if Path(path).is_absolute() or ".." in Path(path).parts or resource.is_symlink():
+        if Path(path).is_absolute() or ".." in Path(path).parts:
+            raise ValueError("Result path must remain inside this run's workspace")
+        registered = self._evidence_cache.read_registered(path)
+        if resource.is_symlink():
             raise ValueError("Result path must remain inside this run's workspace")
         resolved = resource.resolve()
         if not resolved.is_relative_to(self.workspace.resolve()) or not resolved.is_file():
             raise ValueError("Result file not found inside this run's workspace")
+        if registered is None:
+            # An in-workspace directory alias must not bypass a registered path.
+            registered = self._evidence_cache.read_registered(str(resolved.relative_to(self.workspace.resolve())))
+
+        def open_source():
+            if registered is not None:
+                return io.StringIO(registered.decode("utf-8"), newline=None)
+            return resolved.open(encoding="utf-8")
+
         if not isinstance(offset, int) or offset < 0 or not isinstance(limit, int) or not 1 <= limit <= 20:
             raise ValueError("Use offset >= 0 and limit between 1 and 20")
         if fields is not None and (not isinstance(fields, list) or not all(isinstance(f, str) for f in fields)):
@@ -780,7 +1020,7 @@ class ToolRuntime:
         if format == "text":
             if isinstance(characters, bool) or not isinstance(characters, int) or not 1 <= characters <= 10_000:
                 raise ValueError("Use characters between 1 and 10000 for text pages")
-            with resolved.open(encoding="utf-8") as stream:
+            with open_source() as stream:
                 remaining = offset
                 while remaining:
                     chunk = stream.read(min(remaining, 64 * 1024))
@@ -794,7 +1034,7 @@ class ToolRuntime:
             raise ValueError("Unsupported result format")
 
         def source_records():
-            with resolved.open(encoding="utf-8") as stream:
+            with open_source() as stream:
                 if format == "json":
                     data = json.load(stream)
                     yield from data if isinstance(data, list) else [data]

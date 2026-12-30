@@ -37,6 +37,8 @@ without a requested format defaults to an eleven-column Markdown report. The
 sample-context fields are Tissue, Cell line, Sample condition, Condition category,
 and Development stage, replacing the former combined Cellular context column.
 These values must be supported by sample metadata; unknowns are marked Not reported.
+Attached-table workflows instead use the slim `src/agents/sucher/BATCH.md`
+instructions; those instructions do not replace the general discovery schema.
 
 Sucher can now load and execute the ten installed skills in `src/skills/`,
 search the web, fetch official source records/APIs, and parse cached evidence.
@@ -96,7 +98,23 @@ with the original task and its active rows. The host preloads bounded pages and
 then aggregates batch reports for one final source-verifier pass. A short report,
 page size or batch size does not authorize a shortlist or skipped input rows.
 Blank data records and duplicate rows are retained. The model must submit an
-outcome for each stable row ID; prose alone is not a submission.
+outcome for each stable row ID; prose alone is not a submission. Submit outcomes
+incrementally, a few rows at a time, with concise findings/reasons and evidence
+paths rather than repeated source dumps or original values. Keep batch reports
+concise without omitting rows, material uncertainty or source evidence.
+
+For input batches only, deterministic context compaction can run between complete
+turns once serialized conversation JSON exceeds **60,000 characters** and new
+accepted row outcomes have durable checkpoints. It retains the full initial
+prefix (task, initial row deliveries and guards), the three most recent complete
+turns and later system/developer guards, plus mechanical checkpoint/pending-row
+state and evidence/error references. No model summarizes the history. Before
+removing older messages from the live context, the full history is saved under
+`context-checkpoints/` with SHA-256 integrity links; source artifacts are not
+shortened or replaced. Compaction is skipped if its safety checks fail or it
+would not reduce size. The threshold is **not a hard context-size/token bound**,
+and these audit checkpoints do not enable automatic resume. Recover older facts
+from saved evidence/history rather than inferring them from row status.
 
 Parsing rules are strict, not automatic data cleaning:
 
@@ -188,9 +206,9 @@ Local detection, copying and parsing make no model or repository requests.
 Research is **not offline**: staged rows and the task are sent to the configured
 model as batches, and verification makes additional model/source requests.
 Lookups can send identifiers/query terms to external repositories or search
-providers. Smaller batches bound each conversation, not total work, cost or
-scientific uncertainty; large inputs may require many calls, repeat lookups and
-substantial time/disk/API allowances. External calls still require connectivity,
+providers. Smaller batches limit rows per conversation, not total work, cost,
+context size or scientific uncertainty; large inputs may require many calls,
+repeat lookups and substantial time/disk/API allowances. External calls still require connectivity,
 credentials where applicable, and provider availability.
 
 Originals, staged values, raw submissions, evidence and logs persist locally;
@@ -198,6 +216,105 @@ they are not anonymized by attachment handling. The manifest includes local
 source paths for audit (omitted from `list_inputs` model previews). Do not attach
 secrets or sensitive/private sample data unless authorized to share it with the
 configured services. Review provider policies and protect the results directory.
+
+### Token efficiency and evidence reuse
+
+Successful, complete `web_fetch` responses are reused within the same run,
+including across input batches, for unchanged URL/parameter requests. The model
+receives at most a **2,000-character text preview**, not the whole source. Full
+saved responses and retrieval provenance remain immutable cache artifacts with
+SHA-256 integrity checks. Hashes cover saved redacted/decoded evidence, not
+original HTTP wire bytes. Preview clipping is distinct from a partial source;
+errors and partial/truncated source responses are saved for audit but not reused
+as complete evidence. Missing or changed artifacts invalidate reuse. Direct
+`read_result` reads of registered evidence also verify its source/provenance group;
+invalidated paths remain rejected even if their bytes are later restored.
+
+- `lookup_evidence` finds literal, case-insensitive accession/source-text matches
+  in complete run-cached web evidence. Matches are leads, not identity verdicts.
+- `extract_evidence` safely parses complete cached JSON/XML once per artifact and
+  format, then applies record-path selection, literal filtering, field projection
+  and pagination. It returns whole records within the preview allowance, not
+  silently shortened fields. Follow `next_offset`; if no record fits, project
+  fewer fields or use `read_result` for the full saved source.
+- A narrow read-only RDP `fields`/`samples` cache reuses successful validated
+  artifacts across batches, even when only `--output` changes. Query/filter,
+  field, limit and other effective settings must remain unchanged. A hit returns
+  the **original effective arguments, artifact paths and retrieval provenance**;
+  it does not create the newly requested output file. Coverage remains unknown.
+
+This is not a generalized skill cache: Europe PMC skill calls are not cached by
+this mechanism, and there is no cross-run cache. Mechanical parsing/projection
+and RDP scalar-filter checks are not generalized automatic typed metadata
+validation or scientific sample/pair verification. Concise previews/results must
+not silently shorten or replace source evidence. Reuse, compact instructions and
+context compaction aim to reduce repeated model input; **cost savings have not
+been measured and are not guaranteed**.
+
+### Model usage and optional budgets
+
+There is **no token or monetary budget by default**. The `gsm` CLI accepts:
+
+| Option | Value |
+|---|---|
+| `--max-total-tokens` | Positive integer; shared total-token stop threshold for research and verification. |
+| `--max-cost-usd` | Positive finite float; estimated USD stop threshold, requiring both input and output rates at the CLI. |
+| `--input-price-per-million` | Nonnegative finite float, USD per million input tokens. |
+| `--output-price-per-million` | Nonnegative finite float, USD per million output tokens. |
+| `--cached-input-price-per-million` | Optional nonnegative finite float; defaults to the normal input rate. |
+
+Optional token-budget example for the supplied table (starts a new run if you
+choose to execute it):
+
+```sh
+uv run gsm \
+  --input ./riboseq_rnaseq_matched_samples_development_stage_unified.completed_FINAL.csv \
+  --input-batch-size 25 \
+  --max-total-tokens 1000000 \
+  --prompt "Review every supplied row using official metadata. Preserve all original values, submit concise evidence-backed outcomes incrementally, and mark missing, ambiguous or unchecked claims unresolved. Do not equate processing completion with scientific verification."
+```
+
+A monetary threshold requires explicitly configuring **both**
+`--input-price-per-million` and `--output-price-per-million` along with
+`--max-cost-usd`; there is no hardcoded pricing or model-price lookup. Every
+reported USD amount is an **estimate from those configured rates, not a provider
+bill**. The same rates apply to all models, including a different `VERIFIER_MODEL`;
+if they do not represent that model's rates, do not treat its estimate as its
+actual cost. Cache-write tokens use the normal input rate; separate provider
+cache-write surcharges are not handled. Repository/search charges and other
+non-model costs are outside this estimate.
+
+Limits are checked **before the next research or verification model request**
+using previously returned usage, without reserving or predicting the next call.
+An in-flight request may exceed either threshold; this is **not a hard billing
+cap**. Missing or partial core usage under any configured limit stops the next
+request rather than assuming zero. Without a limit, incomplete accounting remains
+visible but does not itself stop requests. Optional cached-read/cache-write
+counters remain unknown when unreported; a different cached-input rate makes the
+cost estimate unknown if the cached-read count is unavailable.
+
+The run workspace contains append-only `model-usage.jsonl` request accounting and
+`usage.json` totals with per-model/per-phase breakdowns, configured rates, limits
+and stop reasons. Counts come from returned response usage (total can be the
+exact sum of reported input and output), not token estimates; cached and reasoning
+subsets are not added twice. Unknown totals/costs are reported as unknown, not
+zero; `known_*` subtotals are only lower bounds when accounting is incomplete.
+Usage records exclude prompt/response bodies and credentials. If a failed or
+cancelled call returns no response usage, its tokens/charges are unavailable;
+absence from the journal does **not** mean it was unbilled.
+
+Accounting storage failures stop further model requests even without a budget.
+The affected tracker remains unhealthy: repair storage and explicitly restore a
+new tracker from the authoritative journal, rather than retrying the old response's
+recording. This is accounting recovery, not automatic input-job resume. Verification
+leaves checks interrupted by accounting failure pending, not scientifically failed.
+
+`status.json` and progress snapshots expose `model_usage`, `metadata_cache` and
+`context_compactions` counters. These describe observed usage/reuse, not measured
+savings or scientific verification. Already-imported Python code in an active
+process does not pick up runtime changes automatically. No active run is restarted
+automatically; preserve its workspace and decide explicitly whether to start a
+new run, which can repeat work and charges.
 
 ### Skill prerequisite recovery
 
@@ -262,8 +379,9 @@ is promised while future searches, source failures and report work are unknown.
 The standalone `python -m agents.verifier` command supports the same
 `--progress-interval` and `--quiet-progress` options. Python callers can opt in with
 `Sucher(config_model, progress=True, progress_interval=30)`. Existing running
-processes must finish or be restarted to load this instrumentation; their results
-are not modified just to display progress.
+processes must finish or be explicitly restarted to load new runtime code; there
+is no automatic restart, and their results are not modified just to display progress.
+Usage/cache/compaction counters are described under Model usage and optional budgets.
 
 ### Research skills
 
@@ -330,9 +448,11 @@ discovery stages all search pages before enrichment. By default, every discovere
 SeqOut accession and linked project is collected, even if the final report only
 ranks a subset.
 
-There are no model-step/tool-call budgets, no default whole-run or per-skill
-deadline, and no worker-imposed file-size, memory, or CPU ceiling. Cached JSONL
-and CSV parsing is incremental, without the former 32 MiB parsing limit. JSON
+There are no model-step/tool-call-count caps, no default token/cost budget or
+whole-run/per-skill deadline, and no worker-imposed file-size, memory, or CPU ceiling.
+Optional token/cost stop thresholds are described above; they do not cap in-flight
+charges. Cached JSONL and CSV parsing is incremental, without the former 32 MiB
+parsing limit. JSON
 objects still require memory for one decoded object; whole JSON documents use
 standard JSON loading. Model previews remain paginated/bounded, which does not
 truncate cached skill exports. Web fetch retains its separate request/body safety
@@ -453,6 +573,10 @@ VERIFIER_MODEL=your-provider-supported-verifier-model
 ```
 
 This does not route requests to another provider or create new credentials.
+Research and verification share the run's usage tracker and optional pre-request
+stop thresholds. Configured cost-estimation rates apply to both models, not their
+provider bills; there is no automatic per-model pricing (see Model usage and
+optional budgets above).
 Every resolvable target may cause a model request, and some official lookups need
 multiple requests. Verifying tens of thousands of datasets can take a long time
 and consume substantial API allowances/cost. There is no 3-lookup/5-claim cap or

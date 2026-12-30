@@ -18,6 +18,7 @@ from pathlib import Path
 from openai import OpenAIError
 
 from agents.sucher.tools import ToolRuntime
+from agents.usage import UsageAccountingError, UsageBudgetExceeded, UsageTracker
 from agents.verifier.inventory import VerificationTarget, collect_targets, selection_audit
 from agents.verifier.sources import SourceDocument, VerificationSources, _PREVIEW
 from config import OpenCodeConfig
@@ -118,7 +119,8 @@ class Verifier:
     def __init__(self, config_model: OpenCodeConfig, runtime: ToolRuntime, *,
                  sources: VerificationSources | None = None,
                  on_update: Callable[[dict], None] | None = None,
-                 retry_from: str | None = None) -> None:
+                 retry_from: str | None = None,
+                 usage: UsageTracker | None = None) -> None:
         self.config_model = config_model
         self.runtime = runtime
         self.root = runtime.workspace.resolve()
@@ -128,6 +130,19 @@ class Verifier:
         self.relative_directory = f"verification_retries/{uuid.uuid4().hex}" if retry_from is not None else "verification"
         self.directory = self._confined(self.root, self.relative_directory)
         self._check_new_artifacts()
+        attached = vars(runtime).get("usage")
+        self.usage: UsageTracker
+        # Mock(spec=UsageTracker) can pass isinstance; accept real instances only.
+        if isinstance(attached, UsageTracker) and issubclass(type(attached), UsageTracker):
+            self.usage = attached
+        elif usage is not None:
+            if not issubclass(type(usage), UsageTracker):
+                raise TypeError("usage must be a real UsageTracker")
+            self.usage = usage
+        else:
+            self.usage = UsageTracker(runtime.workspace)
+        if self.usage is not attached:
+            vars(runtime)["usage"] = self.usage
         self.source_runtime = ToolRuntime(workspace=self.directory / "evidence")
         self.sources = sources or VerificationSources(self.source_runtime)
         self.on_update = on_update
@@ -389,12 +404,14 @@ class Verifier:
             with_options = getattr(client, "with_options")
             if callable(with_options) and not inspect.iscoroutinefunction(with_options):
                 client = with_options(max_retries=0)
+        self.usage.before_request(self.config_model.model, "verification")
         self.model_calls += 1
         response = await client.chat.completions.create(
             model=self.config_model.model,
             messages=[{"role": "system", "content": instructions},
                       {"role": "user", "content": json.dumps(context, ensure_ascii=False)}],
         )
+        self.usage.record(response, model=self.config_model.model, phase="verification")
         if not response.choices:
             raise RuntimeError("Verifier model returned no response")
         choice = response.choices[0]
@@ -494,6 +511,21 @@ class Verifier:
                         for target in remaining:
                             try:
                                 result = await self._verify_one(client, target, instructions, prompt)
+                            except UsageAccountingError as exc:
+                                self.phase = "interrupted"
+                                self.reason = (f"Usage accounting infrastructure failure at {target.accession}: {exc}. "
+                                               "Stopped all model requests; this check and remaining targets are pending, not negative results. "
+                                               "Existing checks and source evidence were preserved. A returned request may already be journaled; "
+                                               "do not retry recording its response. Repair storage and restore a new tracker before explicitly "
+                                               f"retrying with retry_from='{self.relative_directory}'.")
+                                break
+                            except UsageBudgetExceeded as exc:
+                                self.phase = "interrupted"
+                                self.reason = (f"{exc}; stopped before verifying {target.accession}. "
+                                               "Remaining targets are pending, not negative results. "
+                                               "Existing checks and source evidence were preserved. "
+                                               f"Review usage.json and limits before explicitly retrying with retry_from='{self.relative_directory}'.")
+                                break
                             except (RuntimeError, OSError, OpenAIError) as exc:
                                 code = getattr(exc, "status_code", None)
                                 result = {"accession": target.accession, "status": "failed",

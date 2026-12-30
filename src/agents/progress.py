@@ -144,6 +144,21 @@ class ProgressReporter:
                 f"{key}={_count(input_rows.get(key))}"
                 for key in ("total_rows", "submitted_rows", "completed", "unresolved", "failed", "pending")
             ) + f", batches={_count(input_rows.get('batches_finished'))}/{_count(input_rows.get('batches_total'))}")
+        usage = snapshot.get("model_usage") or {}
+        if usage:
+            parts.append("model usage (provider-reported): " + ", ".join(
+                f"{key}={_count(usage.get(key))}"
+                for key in ("calls", "input_tokens", "output_tokens", "cached_input_tokens", "total_tokens")
+            ))
+            if usage.get("cost_usd") is not None:
+                parts.append(f"configured-rate cost estimate USD={usage['cost_usd']:.6f}")
+            elif usage.get("calls", 0):
+                parts.append("cost estimate=unknown (usage/pricing unavailable)")
+        cache = snapshot.get("metadata_cache") or {}
+        if cache:
+            parts.append(f"metadata cache: web_hits={_count(cache.get('hits'))}, rdp_hits={_count(cache.get('rdp_hits'))}")
+        if snapshot.get("context_compactions"):
+            parts.append(f"context compactions={snapshot['context_compactions']:,}")
         if verification:
             parts.append("verification: " + ", ".join(
                 f"{key}={_count(verification.get(key))}"

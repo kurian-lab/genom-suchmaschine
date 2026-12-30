@@ -7,6 +7,8 @@ from typing import Any
 from openai import OpenAIError
 
 from agents.progress import ProgressReporter
+from agents.usage import UsageAccountingError, UsageBudgetExceeded, UsageTracker
+from agents.sucher.context import InputContext
 from agents.sucher.tools import PREVIEW_CHARS, TOOLS, ToolRuntime
 from agents.verifier.reporting import reviewed_report
 from agents.verifier.verifier import Verifier
@@ -18,11 +20,19 @@ class Sucher:
 
     def __init__(self, config_model: OpenCodeConfig, *, runtime: ToolRuntime | None = None,
                  timeout: float | None = None, progress: bool = False,
-                 progress_interval: float = 30.0) -> None:
+                 progress_interval: float = 30.0, context_threshold_chars: int = 60_000) -> None:
         if timeout is not None and timeout <= 0:
             raise ValueError("Agent timeout must be positive when supplied")
         self.config_model = config_model
         self.runtime = runtime or ToolRuntime()
+        attached_usage = vars(self.runtime).get("usage")
+        self.usage = (attached_usage if isinstance(attached_usage, UsageTracker)
+                      and issubclass(type(attached_usage), UsageTracker) else UsageTracker(self.runtime.workspace))
+        self.runtime.usage = self.usage
+        if type(context_threshold_chars) is not int or context_threshold_chars < 0:
+            raise ValueError("context_threshold_chars must be a nonnegative integer")
+        self.context_threshold_chars = context_threshold_chars
+        self.context_compactions = 0
 
         self.timeout = timeout
         self.partial_reason: str | None = None
@@ -52,6 +62,9 @@ class Sucher:
             "verification": self.verification if self.verification["status"] != "not_started" else {},
             "active_export": self.runtime.export_progress(),
             "input_processing": self._input_summary(),
+            "model_usage": self.usage.summary(),
+            "metadata_cache": self._cache_summary(),
+            "context_compactions": self.context_compactions,
         }
 
     async def run(self, prompt: str) -> str:
@@ -93,6 +106,23 @@ class Sucher:
             self.partial_reason = "Research cancelled before completion"
             self._save_status()
             raise
+        except UsageBudgetExceeded as exc:
+            self.execution_status = "budget_exhausted"
+            self.partial_reason = (
+                f"{exc}. Accepted row checkpoints and evidence are preserved; unsubmitted rows remain pending. "
+                "Inspect usage.json, status.json and input-row-results.jsonl. Automatic resume is not available."
+            )
+            self._save_status()
+            raise RuntimeError(f"{self.partial_reason} Workspace: {self.runtime.workspace}") from exc
+        except UsageAccountingError as exc:
+            self.execution_status = "accounting_failed"
+            self.partial_reason = (
+                f"{exc}. No further model requests will be made. Evidence and accepted row checkpoints "
+                "are preserved; repair accounting storage before starting another run. "
+                "Do not retry recording the same response; a journal entry may already exist."
+            )
+            self._save_status()
+            raise RuntimeError(f"{self.partial_reason} Workspace: {self.runtime.workspace}") from exc
         except (RuntimeError, OpenAIError, OSError) as exc:
             self.execution_status = "failed"
             self.partial_reason = str(exc)
@@ -110,6 +140,9 @@ class Sucher:
             "source_verification": self.verification,
             "skill_execution": self.runtime.skill_execution_summary(),
             "input_processing": self._input_summary(),
+            "model_usage": self.usage.summary(),
+            "metadata_cache": self._cache_summary(),
+            "context_compactions": self.context_compactions,
             "source_verification_complete": self.verification.get("all_verified", False),
             "collection_complete": coverage["status"] == "complete",
             "coverage": coverage,
@@ -176,6 +209,10 @@ class Sucher:
         self.runtime._save("response.md", content)
         self._save_status(response_written=True)
         return content
+
+    def _cache_summary(self) -> dict:
+        summary = getattr(self.runtime, "metadata_cache_summary", None)
+        return summary() if callable(summary) else {}
 
     def _input_summary(self) -> dict:
         summary = getattr(self.runtime, "input_summary", None)
@@ -382,7 +419,8 @@ class Sucher:
             record_delivery(batch["batch_id"], delivered_row_ids=delivered, deferred_rows=deferred)
 
     async def _run(self, prompt: str, *, verify_report: bool = True) -> str:
-        instructions = files("agents.sucher").joinpath("AGENTS.md").read_text(encoding="utf-8")
+        instruction_file = "BATCH.md" if self._input_batch is not None else "AGENTS.md"
+        instructions = files("agents.sucher").joinpath(instruction_file).read_text(encoding="utf-8")
         instructions += "\n\n## Installed skills\n" + self.runtime.catalog()
         instructions += (
             "\n\nPartial searches are explicitly allowed for this run. Disclose all caps and omissions."
@@ -420,15 +458,23 @@ class Sucher:
             {"role": "system", "content": instructions},
             {"role": "user", "content": prompt},
         ]
+        context = None
         if self._input_batch is not None:
             await self._preload_input_batch(messages)
+            context = InputContext(self.runtime, self._input_batch,
+                                   threshold_chars=self.context_threshold_chars)
+            context.set_prefix(messages)
         async with self.config_model.async_client() as client:
             while True:
+                if context is not None and context.maybe_compact(messages):
+                    self.context_compactions += 1
+                self.usage.before_request(self.config_model.model, "research")
                 self.activity = "waiting for model: research/report planning"
                 response = await client.chat.completions.create(
                     model=self.config_model.model, messages=messages,
                     tools=TOOLS, tool_choice="auto",
                 )
+                self.usage.record(response, model=self.config_model.model, phase="research")
                 self.research_steps += 1
                 message = self._message(response)
                 calls = getattr(message, "tool_calls", None) or []
