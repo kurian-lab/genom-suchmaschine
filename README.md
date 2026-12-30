@@ -43,6 +43,162 @@ search the web, fetch official source records/APIs, and parse cached evidence.
 The OpenCode model must support OpenAI-compatible function/tool calling. The
 agent sends tool results back to the model until it can produce a final answer.
 
+### Local CSV, TSV and Excel attachments
+
+Attach existing local `.csv`, `.tsv`, `.xlsx` or legacy `.xls` files with
+**repeatable `--input` (preferred)** and describe the task in `--prompt`:
+
+```sh
+uv run gsm --input ./samples.csv --input ./annotations.xlsx \
+  --input-batch-size 25 \
+  --prompt "Review every supplied row, preserve original values, and record evidence-backed results or explicit unresolved reasons."
+```
+
+For the supplied matched-sample table, run this from the project directory:
+
+```sh
+uv run gsm \
+  --input ./riboseq_rnaseq_matched_samples_development_stage_unified.completed_FINAL.csv \
+  --input-batch-size 25 \
+  --prompt "Review every row for source-supported matched Ribo-seq/RNA-seq biological samples, sample/run mappings, development stage, and RNA-seq FASTQ URLs. Use official metadata without downloading raw reads. Preserve all original columns and rows; add findings and cached evidence references. Mark missing, ambiguous, conflicting, or unchecked claims unresolved rather than guessing. Do not equate processing completion with scientific verification."
+```
+
+A single prompt can also explicitly name an existing local file; no separate
+attachment step is required:
+
+```sh
+uv run gsm --prompt "Review every row in ./riboseq_rnaseq_matched_samples_development_stage_unified.completed_FINAL.csv for source-supported matched Ribo-seq/RNA-seq biological samples, sample/run mappings, development stage, and RNA-seq FASTQ URLs. Use official metadata without downloading raw reads. Preserve all original columns and rows; add findings and cached evidence references. Mark missing, ambiguous, conflicting, or unchecked claims unresolved rather than guessing. Do not equate processing completion with scientific verification."
+```
+
+Prompt autodetection applies **only when no explicit inputs have been selected**.
+It attaches explicitly named, existing supported local tables in first-mention
+order, not arbitrary local files. Relative paths resolve from the current working
+directory, or from the containing directory of a UTF-8 prompt file passed to
+`--prompt`. Quote or backtick paths containing spaces within the prompt. There is
+no globbing, directory scan, URL download or symlink traversal; missing or
+unsupported names are not attached. Explicit `--input` paths instead receive CLI
+existence/readability checks, and staging rejects unsupported formats and symlink
+paths. Repeat `--input` for every intended attachment rather than mixing it with
+implicit names; repeated identical absolute source paths are deduplicated by the CLI.
+
+Passing a table path directly as `--prompt ./samples.csv` attaches it and uses a
+generic structure/data-quality inspection request, not the table bytes as prompt
+instructions. For a specific transformation or scientific review, use `--input`
+with an explicit task. Other existing prompt-file paths are read as UTF-8 text.
+
+#### All rows, sheets and batches
+
+`--input-batch-size` is a positive integer, default **25 rows per automatic batch,
+not a total-row limit**. Staging retains every parsed data row across all supplied
+files and all Excel worksheets, in source order. Batches do not cross sheets;
+empty sheets remain in the manifest. Each batch gets a separate model conversation
+with the original task and its active rows. The host preloads bounded pages and
+then aggregates batch reports for one final source-verifier pass. A short report,
+page size or batch size does not authorize a shortlist or skipped input rows.
+Blank data records and duplicate rows are retained. The model must submit an
+outcome for each stable row ID; prose alone is not a submission.
+
+Parsing rules are strict, not automatic data cleaning:
+
+- The first logical CSV/TSV record or Excel row 1 is the header; there is no
+  preamble detection. Headers must be nonempty text and unique after stripping
+  surrounding whitespace for validation; original header spelling/spacing is
+  preserved. Empty or non-text headers and duplicates are rejected. Truly empty
+  sheets/files and header-only sheets have no data rows and are recorded as such.
+- CSV uses commas, TSV uses tabs, with strict quoted-record parsing. Encoding is
+  UTF-8 with optional BOM, or UTF-16 **with BOM**; there is no encoding/delimiter
+  guessing or legacy-codepage fallback. CSV/TSV values remain strings. Logical
+  record numbers, not physical line numbers inside quoted multiline fields,
+  identify source rows. Nonblank records must match header width; physically
+  blank records are retained as empty-string cells.
+- Excel is read in workbook worksheet order using `openpyxl`/`defusedxml` for
+  `.xlsx` and `xlrd` for `.xls` (installed by `uv sync`). Missing trailing cells
+  become null; nonempty cells beyond the header width are rejected. Dates/times
+  become ISO strings, durations become strings, and ordinary numbers, booleans
+  and nulls retain their JSON types; unsupported/non-finite values are rejected.
+- `.xlsx` formula text is preserved, not evaluated; cached formula results are
+  not used. Array/data-table formulas retain typed expressions/metadata. Legacy
+  `.xls` exposes cached cell values, **not formula text**; error cells retain
+  error text and numeric code. Neither reader executes formulas or macros.
+  The original workbook is preserved, but staging is a value/metadata extraction,
+  not a formatting-preserving workbook round trip. Malformed input aborts staging
+  without publishing a partial manifest.
+
+#### Row results, checkpoints and output layout
+
+The source files are never overwritten. Under the run's unique
+`results/sucher_*/` workspace (printed on stderr):
+
+- `inputs/originals/input-NNNNNN.<ext>`: byte copies of the original attachments.
+- `inputs/manifest.json`: original names/local source paths, SHA-256 hashes, sizes,
+  sheet names/columns, row counts, warnings and ordered batch inventory.
+- `inputs/sheets/*.jsonl` and `inputs/batches/batch-NNNNNN.jsonl`: original staged
+  values with IDs such as `input-000001:sheet-0001:row-2`, input ID, sheet name
+  (`null` for CSV/TSV) and source row number. IDs follow input/sheet order and
+  source row position, not cell values; duplicates have distinct IDs. Reordering
+  inputs or source rows changes those identities.
+- `input-delivery/`: full cached row objects and delivery markers for rows too
+  large for a tool preview. Sucher must read the entire cached row in text pages
+  before marking it completed, or submit an honest unresolved outcome.
+- `inputs/row-submissions/submission-*.jsonl`: durable, append-only transactions
+  for validated model submissions and host resolutions, including raw model
+  submissions. Only published `.jsonl` checkpoints are committed; leftover
+  `.tmp` files are not. A failure after checkpoint publication blocks further
+  row writes by that manager to prevent conflicting outcomes.
+- `input-row-results.jsonl`: final ordered snapshot of **every** staged row,
+  keeping original `values` separate from added `result`, `status`,
+  `evidence_files`, `review_origin` and `model_reviewed`. Outcomes are `completed`,
+  `unresolved`, `failed`, or `pending` for rows without a recorded outcome.
+  Evidence paths must reference existing files inside this workspace; that path
+  check does not validate their scientific content.
+- `input-batch-reports/batch-NNNNNN.md`: individual batch reports;
+  `extraction-report.md`: aggregate before verification; `response.md`: delivered
+  report with applicable warnings. Research logs/evidence and `verification/`
+  artifacts remain alongside these files. There is no automatic enriched CSV or
+  Excel export; ordered machine-readable row results are JSONL.
+
+`status.json` exposes `input_processing`: total/model-submitted/completed/
+unresolved/failed/pending rows, batch counts, `all_rows_accounted`,
+`all_rows_submitted`, and deferred unread-row counts. A model submission may be
+unresolved or failed. After one missing-row correction opportunity per normally
+finished batch, the host records remaining omissions as unresolved with
+`review_origin: host`, `model_reviewed: false`; these do not count as model
+submissions. Merely accounting for every row is not reviewing every row.
+
+**`completed` means model-reported task processing, NOT independent scientific
+verification.** Even `input_processing.status: complete` only means all rows were
+reported completed. The final verifier is study/project-oriented; it does not
+independently audit every attached sample/run pair, URL or row result, and does
+not upgrade these row statuses into scientific proof. Shared study IDs, labels,
+or attachment assertions alone do not establish matched biological samples.
+There is no new deterministic sample-pair verifier.
+
+Interruptions leave accepted checkpoints intact; graceful cleanup attempts to
+write row results with unsubmitted/unstarted rows still pending, not reviewed.
+A forced kill can leave checkpoints without a final row-result snapshot or
+report. **There is no automatic interrupted-job resume or CLI checkpoint-replay
+command.** Preserve and inspect the workspace; rerunning `gsm` starts a new
+workspace and may repeat work/costs. Completed row-result snapshots are not
+silently overwritten. The separate verifier retry command below retries source
+verification of a saved extraction; it does not resume input-row processing.
+
+#### Attachment costs and privacy
+
+Local detection, copying and parsing make no model or repository requests.
+Research is **not offline**: staged rows and the task are sent to the configured
+model as batches, and verification makes additional model/source requests.
+Lookups can send identifiers/query terms to external repositories or search
+providers. Smaller batches bound each conversation, not total work, cost or
+scientific uncertainty; large inputs may require many calls, repeat lookups and
+substantial time/disk/API allowances. External calls still require connectivity,
+credentials where applicable, and provider availability.
+
+Originals, staged values, raw submissions, evidence and logs persist locally;
+they are not anonymized by attachment handling. The manifest includes local
+source paths for audit (omitted from `list_inputs` model previews). Do not attach
+secrets or sensitive/private sample data unless authorized to share it with the
+configured services. Review provider policies and protect the results directory.
+
 ### Skill prerequisite recovery
 
 Installed skills must still have their `SKILL.md` loaded before execution. If the
@@ -81,6 +237,8 @@ accessions, pending work and failures. Verification has separate total, attempte
 verified, failed and pending counts. Model waits and long-running skills continue
 to produce heartbeat messages; individual records/tool calls are not printed.
 stdout remains the final report, so redirecting it does not mix in progress logs.
+For `gsm`, `--progress-interval` and `--quiet-progress` are mutually exclusive.
+Quiet mode alone is valid; the implicit 30-second default is not an explicit setting.
 
 ```sh
 uv run gsm --prompt "Find human ribosome profiling datasets" --progress-interval 15
@@ -279,6 +437,10 @@ scientific correctness. Compound claims require evidence for every material part
 Study-level presence of both assays, or `OTHER` library strategy alone, does not
 establish matched Ribo-seq/RNA-seq biological samples. The verifier still relies on
 its fetched source evidence and does not perform a full sample-pairing/QC audit.
+For attached tables, its study/project inventory and parsed report claims are
+not a full audit of `input-row-results.jsonl`: sample/run IDs are not independent
+verification targets, and a passed summary does not certify every row, assay
+assignment, FASTQ URL or biological pair.
 
 ### Verification configuration and cost
 
@@ -370,9 +532,13 @@ with the latest attempt, and writes a warning-bearing `reviewed-report.md` insid
 the new attempt directory. Live retries contact repositories and the configured
 model and can incur API usage; they are not an offline repair of scientific claims.
 
-Deterministic artifact validators and `.xlsx` export remain unimplemented.
-Other local files mentioned within a prompt are not automatically read; pass the
-intended input as the prompt file.
+Standalone deterministic artifact/scientific sample-pair validators and `.xlsx`
+**export** remain unimplemented. This is separate from supported CSV/TSV/XLSX/XLS
+**input** staging and its structural/row-accounting checks. Explicitly named,
+existing local tables can be autodetected within a prompt when no inputs have
+already been selected; repeatable `--input` is the preferred, unambiguous method
+(see Local CSV, TSV and Excel attachments above). Arbitrary other local files
+mentioned in prose are not automatically read.
 
 ## Usage
 
@@ -383,13 +549,16 @@ uv run gsm --prompt "Find human ribosome profiling datasets on hiPSC"
 ```
 
 
-You can also pass an existing file path to use its UTF-8 contents as the prompt:
+You can also pass an existing non-table file path to use its UTF-8 contents as the prompt:
 
 ```sh
 uv run gsm --prompt ./input.txt
 ```
 
-Arguments that do not point to an existing file are passed as literal prompts.
+Arguments that do not point to an existing file are passed as literal prompts;
+explicit existing table paths named in that text may still be attached as described
+above. A supported table passed directly as `--prompt` is attached for generic
+inspection instead of being decoded as prompt text.
 
 To make `gsm` available outside the project, install it as a uv tool:
 

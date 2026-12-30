@@ -267,14 +267,16 @@ class CLIProgressIntegrationTests(OfflineFixture, unittest.TestCase):
 
                 def make_agent(config, **options):
                     self.assertIs(config, self.config)
-                    self.assertEqual(options, {"progress": not quiet, "progress_interval": 0.01})
+                    self.assertEqual(options, {"progress": not quiet, "progress_interval": 30.0 if quiet else 0.01})
                     agent = Sucher(config, runtime=self.runtime, **options)
                     agents.append(agent)
                     return agent
 
-                args = ["--prompt", "Offline task", "--progress-interval", "0.01"]
+                args = ["--prompt", "Offline task"]
                 if quiet:
                     args.append("--quiet-progress")
+                else:
+                    args.extend(["--progress-interval", "0.01"])
                 with patch("main.get_config_llm", return_value=self.config), patch(
                     "main.Sucher", side_effect=make_agent
                 ) as constructor, patch("agents.sucher.sucher.get_verifier_config", return_value=self.config), patch(
@@ -291,6 +293,32 @@ class CLIProgressIntegrationTests(OfflineFixture, unittest.TestCase):
                 self.assertEqual("phase=report_returned" in result.stderr, not quiet)
                 self.assertIsNone(agents[0].progress._task)
                 self.assertIsNone(self.runtime.on_progress)
+
+    def test_main_rejects_both_progress_options_before_config_or_agent(self):
+        for options in (
+            ["--progress-interval", "15", "--quiet-progress"],
+            ["--quiet-progress", "--progress-interval", "15"],
+            ["--progress-interval", "30", "--quiet-progress"],
+            ["--quiet-progress", "--progress-interval=30"],
+        ):
+            with self.subTest(options=options), patch("main.get_config_llm") as config, patch(
+                "main.Sucher"
+            ) as constructor:
+                result = CliRunner().invoke(main, ["--prompt", "Offline task", *options])
+                self.assertEqual(result.exit_code, 2)
+                self.assertEqual(result.stdout, "")
+                self.assertIn("--quiet-progress cannot be combined with --progress-interval", result.stderr)
+                config.assert_not_called()
+                constructor.assert_not_called()
+
+    def test_main_rejects_configured_interval_with_quiet_progress(self):
+        with patch("main.get_config_llm") as config, patch("main.Sucher") as constructor:
+            result = CliRunner().invoke(main, ["--prompt", "Offline task", "--quiet-progress"],
+                                        default_map={"progress_interval": 15.0})
+        self.assertEqual(result.exit_code, 2)
+        self.assertIn("cannot be combined", result.stderr)
+        config.assert_not_called()
+        constructor.assert_not_called()
 
     def test_main_rejects_nonpositive_interval_before_config_or_agent(self):
         for interval in ("0", "-0.01"):

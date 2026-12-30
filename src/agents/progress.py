@@ -138,6 +138,12 @@ class ProgressReporter:
                 f"{key}={_count(active_export.get(key))}"
                 for key in ("search_pages", "search_hits", "projects_written")
             ))
+        input_rows = snapshot.get("input_processing") or {}
+        if input_rows.get("status") not in {None, "untracked"}:
+            parts.append("input rows (model-reported, not independently verified): " + ", ".join(
+                f"{key}={_count(input_rows.get(key))}"
+                for key in ("total_rows", "submitted_rows", "completed", "unresolved", "failed", "pending")
+            ) + f", batches={_count(input_rows.get('batches_finished'))}/{_count(input_rows.get('batches_total'))}")
         if verification:
             parts.append("verification: " + ", ".join(
                 f"{key}={_count(verification.get(key))}"

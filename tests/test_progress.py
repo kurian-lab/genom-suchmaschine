@@ -59,6 +59,28 @@ class ProgressTests(unittest.TestCase):
         self.assertIn("projects_written=12", message)
         self.assertIn("catalogued=1,000", message)
 
+    def test_input_progress_counts_are_separate_and_do_not_disclose_cell_values(self):
+        self.state["input_processing"] = {
+            "status": "partial", "total_rows": 1889, "submitted_rows": 25,
+            "completed": 22, "unresolved": 2, "failed": 1, "pending": 1864,
+            "batches_finished": 1, "batches_total": 76,
+            "values": {"private_cell": "sensitive input value"},
+        }
+        self.reporter.report()
+        message = self.messages[-1]
+        for text in (
+            "input rows (model-reported, not independently verified)",
+            "total_rows=1,889", "submitted_rows=25", "completed=22",
+            "unresolved=2", "failed=1", "pending=1,864", "batches=1/76",
+            "catalogued=1,000", "pending=11,000",
+        ):
+            self.assertIn(text, message)
+        self.assertNotIn("sensitive input value", message)
+        self.assertNotIn("private_cell", message)
+        self.state["input_processing"] = {"status": "untracked"}
+        self.reporter.report(force=True)
+        self.assertNotIn("input rows", self.messages[-1])
+
     def test_activity_is_throttled_but_phase_changes_are_immediate(self):
         self.reporter.report()
         self.state["activity"] = "waiting for long operation"
