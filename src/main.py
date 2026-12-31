@@ -123,7 +123,7 @@ def main(prompt: str, allow_partial_search: bool, skill_timeout: float | None,
     try:
         config_model = get_config_llm()
         
-        click.echo(f"Using: {config_model.model}", err=True)
+        click.echo(f"Using: {config_model.model} (provider: {getattr(config_model, 'provider', 'opencode')})", err=True)
         
         options = {"progress": not quiet_progress, "progress_interval": progress_interval}
         if prepared_runtime is not None:

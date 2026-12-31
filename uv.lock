@@ -272,6 +272,7 @@ dependencies = [
     { name = "defusedxml" },
     { name = "httpx" },
     { name = "openai" },
+    { name = "openai-codex" },
     { name = "openpyxl" },
     { name = "python-dotenv" },
     { name = "requests" },
@@ -286,6 +287,7 @@ requires-dist = [
     { name = "defusedxml", specifier = ">=0.7.1,<1" },
     { name = "httpx", specifier = ">=0.27,<1" },
     { name = "openai", specifier = ">=1.0.0" },
+    { name = "openai-codex", specifier = "==0.180.0" },
     { name = "openpyxl", specifier = ">=3.1.5,<4" },
     { name = "python-dotenv", specifier = ">=1.2.0" },
     { name = "requests", specifier = ">=2.31,<3" },
@@ -559,6 +561,35 @@ wheels = [
 ]
 
 [[package]]
+name = "openai-codex"
+version = "0.180.0"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "openai-codex-cli-bin" },
+    { name = "packaging" },
+    { name = "pydantic" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/49/56/0a92dd5c46f5601f648417dc498d18083d6b7273eea0a32fe554130adf51/openai_codex-0.180.0.tar.gz", hash = "sha256:4673286584f232b243d89c62a43af0047bebbdfa4a20bc04552fdc45951bacaf", size = 105616 }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/96/23/3202e30a73040844f7c06fc7e0449d69f086abdea87482b9f7ea379fc05c/openai_codex-0.180.0-py3-none-any.whl", hash = "sha256:df0e2134390305689a99fc3abbfbe7a1692510612f070a9cf2a95a70ace90aa4", size = 112118 },
+]
+
+[[package]]
+name = "openai-codex-cli-bin"
+version = "0.180.0"
+source = { registry = "https://pypi.org/simple" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/d9/d7/040cf85fad13d91b6c0e089f29b86592de5c2023f7380c47a5fe64840a0c/openai_codex_cli_bin-0.180.0-py3-none-macosx_10_9_x86_64.whl", hash = "sha256:9a46972f8aa87454636521336e2a23d5f1012035fd534be995c2a2e926c82e8a", size = 183642002 },
+    { url = "https://files.pythonhosted.org/packages/21/5f/e76dd4c0232c7cd296deb2cf5dd9ad497d7fe34d7159327da76c673e3fc3/openai_codex_cli_bin-0.180.0-py3-none-macosx_11_0_arm64.whl", hash = "sha256:8a07672312cd1a2c40a4f77238c6c8770af463bfcfabd32fe713512ed5be0ed6", size = 169622877 },
+    { url = "https://files.pythonhosted.org/packages/c4/80/c86934540af307590317e35a8b28ed6b86a6051f0fb261edff83a81bf466/openai_codex_cli_bin-0.180.0-py3-none-manylinux_2_17_aarch64.whl", hash = "sha256:6ebc7de7e09467a14a0ea6191f1799864062be1e7bd2d7affba08a752c660971", size = 184308294 },
+    { url = "https://files.pythonhosted.org/packages/d1/85/e6121a14cbb78f558ac5c781b1f13763ce98f721e300a3107fb876694771/openai_codex_cli_bin-0.180.0-py3-none-manylinux_2_17_x86_64.whl", hash = "sha256:18b8cf470131c06674590130d6d90f21991e65ebdc04c55b70a6e184e769c11d", size = 182415297 },
+    { url = "https://files.pythonhosted.org/packages/7e/93/652279e3edf809002d0c02f3508967adc1b8cadb3fa3e40b965dd679e6c9/openai_codex_cli_bin-0.180.0-py3-none-musllinux_1_1_aarch64.whl", hash = "sha256:4ef366ceafb87fba60cbbe1e4e73a40e9d5e49a4bc858a8bad006be0455d5937", size = 201469766 },
+    { url = "https://files.pythonhosted.org/packages/e4/4f/79d599304082b8c0bcb195e5335bcd78b428bcaac2897d70aac12a73203c/openai_codex_cli_bin-0.180.0-py3-none-musllinux_1_1_x86_64.whl", hash = "sha256:f8ad7a861aa4d7b0a2eac39a4df13635e5b599df30c098eae0acd3a0e42605c9", size = 199674823 },
+    { url = "https://files.pythonhosted.org/packages/a6/95/63c16da86a998939176eb8a0f7419eae5f8130561f5f7b9b2c696eefb04e/openai_codex_cli_bin-0.180.0-py3-none-win_amd64.whl", hash = "sha256:616c8bea1a722e940fcedd0b53306fe2c11874a7bc0a2f2cfed407281616a27f", size = 201058088 },
+    { url = "https://files.pythonhosted.org/packages/a4/f6/15bcdab941585553161fd8ac79a92d6ac99d48b8a7b3e3a7fb9f0b256606/openai_codex_cli_bin-0.180.0-py3-none-win_arm64.whl", hash = "sha256:ca548881caad484da12bbaf5079dee092dc206c139fc28f9904f47e013da6b1f", size = 185712690 },
+]
+
+[[package]]
 name = "openpyxl"
 version = "3.1.5"
 source = { registry = "https://pypi.org/simple" }
@@ -568,6 +599,15 @@ dependencies = [
 sdist = { url = "https://files.pythonhosted.org/packages/3d/f9/88d94a75de065ea32619465d2f77b29a0469500e99012523b91cc4141cd1/openpyxl-3.1.5.tar.gz", hash = "sha256:cf0e3cf56142039133628b5acffe8ef0c12bc902d2aadd3e0fe5878dc08d1050", size = 186464 }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/c0/da/977ded879c29cbd04de313843e76868e6e13408a94ed6b987245dc7c8506/openpyxl-3.1.5-py2.py3-none-any.whl", hash = "sha256:5282c12b107bffeef825f4617dc029afaf41d0ea60823bbb665ef3079dc79de2", size = 250910 },
+]
+
+[[package]]
+name = "packaging"
+version = "26.4"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/c3/75/ffb1dc0ed12352139fb4ca0e3fde4325a23e3d0f3f40efe89717bc4f557b/packaging-26.4.tar.gz", hash = "sha256:c4b671c41ddb9bf26e543c37723610d28fb6bf7affc4da17cf048d419d2c062a", size = 355877 }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/ba/7b/5504f91c9c2733f693d7759e50ede5d27119d4da7e5836c46d3b5ff81d56/packaging-26.4-py3-none-any.whl", hash = "sha256:81383611a09c1bc0b08b76e0fd5829d7c6824c65b27a6aee339da133f4233ea2", size = 140049 },
 ]
 
 [[package]]

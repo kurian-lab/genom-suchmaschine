@@ -12,13 +12,13 @@ from agents.sucher.context import InputContext
 from agents.sucher.tools import PREVIEW_CHARS, TOOLS, ToolRuntime
 from agents.verifier.reporting import reviewed_report
 from agents.verifier.verifier import Verifier
-from config import OpenCodeConfig, get_verifier_config
+from config import LLMConfig, get_verifier_config
 
 
 class Sucher:
     """Run Sucher with repository skills and public-web research tools."""
 
-    def __init__(self, config_model: OpenCodeConfig, *, runtime: ToolRuntime | None = None,
+    def __init__(self, config_model: LLMConfig, *, runtime: ToolRuntime | None = None,
                  timeout: float | None = None, progress: bool = False,
                  progress_interval: float = 30.0, context_threshold_chars: int = 60_000) -> None:
         if timeout is not None and timeout <= 0:
@@ -284,7 +284,7 @@ class Sucher:
     @staticmethod
     def _message(response):
         if not response.choices:
-            raise RuntimeError("Sucher received an empty response from OpenCode.")
+            raise RuntimeError("Sucher received an empty response from the model provider.")
         choice = response.choices[0]
         if choice.message.refusal:
             raise RuntimeError(f"Sucher request refused: {choice.message.refusal}")
@@ -295,7 +295,7 @@ class Sucher:
     @staticmethod
     def _content(message) -> str:
         if not message.content or not message.content.strip():
-            raise RuntimeError("Sucher received an empty response from OpenCode.")
+            raise RuntimeError("Sucher received an empty response from the model provider.")
         return message.content
 
 

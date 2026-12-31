@@ -1,28 +1,139 @@
 # Genom Suchmaschine
 
-## OpenCode configuration
+## LLM provider configuration
 
-Install dependencies and create your local configuration:
+Install dependencies with `uv sync`, then create a private `.env` using one of
+the snippets below. The command searches for `.env` in the current directory and
+its parents. Existing environment variables take precedence. Keep `.env` private;
+it is ignored by Git.
 
-```sh
-uv sync
-cp .env.example .env
+Set `LLM_PROVIDER=opencode` or `LLM_PROVIDER=openai` (`codex` is an alias for
+`openai`). If `LLM_PROVIDER` is absent:
+
+- OpenAI is inferred only when at least one of `OPENAI_MODEL`,
+  `OPENAI_CODEX_HOME` or `OPENAI_CODEX_BIN` is nonempty.
+- Otherwise, OpenCode remains the default. `OPENAI_API_KEY` does not select or
+  authenticate the OpenAI provider.
+- If both providers are configured, ambiguous configuration fails: explicitly set
+  `LLM_PROVIDER` to choose one rather than relying on inference.
+
+`get_config_llm()` in `src/config.py` returns the `LLMConfig` union:
+`OpenCodeConfig` or `CodexConfig`. OpenCode retains its `client()` /
+`async_client()` methods for its OpenAI-compatible API; the Codex configuration
+uses the SDK adapter described below. Running the CLI sends the supplied prompt
+and workflow evidence to the selected provider and prints Sucher's response.
+
+### OpenCode configuration
+
+```dotenv
+LLM_PROVIDER=opencode
+OPENCODE_API_KEY=your-own-key
+OPENCODE_PLAN=console
+# Optional overrides:
+# OPENCODE_MODEL=your-plan-supported-model
+# OPENCODE_BASE_URL=your-plan-endpoint
+# OPENCODE_SESSION_ID=your-session-id
 ```
 
 Set `OPENCODE_API_KEY` in `.env` to your own key. Use `OPENCODE_PLAN=console`
 (the default) or `OPENCODE_PLAN=go` for a Go subscription. Model and endpoint
 defaults match the selected plan; override them with `OPENCODE_MODEL` and
-`OPENCODE_BASE_URL` if needed. `OPENCODE_SESSION_ID` is optional.
+`OPENCODE_BASE_URL` if needed. `OPENCODE_SESSION_ID` is optional. API usage may
+incur charges under your plan.
 
-The command searches for `.env` in the current directory and its parents.
-Existing environment variables take precedence. Keep `.env` private; it is
-ignored by Git.
+### OpenAI / ChatGPT configuration
 
-`get_config_llm()` in `src/config.py` returns an `OpenCodeConfig` with model
-settings and `client()` / `async_client()` methods for OpenCode's
-OpenAI-compatible API. Loading configuration does not make an API request.
-Running the CLI sends the supplied prompt to the configured OpenCode model and
-prints Sucher's response. API usage may incur charges under your plan.
+The OpenAI provider uses the official **`openai-codex==0.180.0` Python SDK over
+Codex app-server**, not ACP or the API-key-based OpenAI API. It uses an existing
+ChatGPT sign-in, forces `chatgpt` authentication and validates the signed-in
+account. There is **no paid API fallback**, and `OPENAI_API_KEY` is not used.
+A ChatGPT Plus user can sign in with their ChatGPT account.
+
+```dotenv
+LLM_PROVIDER=openai
+# Optional: codex-default is the default sentinel, not a literal model ID.
+# OPENAI_MODEL=codex-default
+# Optional: separate Codex credentials/configuration location.
+# OPENAI_CODEX_HOME=/absolute/path/to/dedicated-codex-home
+# Optional: compatible Codex runtime executable.
+# OPENAI_CODEX_BIN=/absolute/path/to/codex
+```
+
+The default `OPENAI_MODEL=codex-default` sentinel leaves model selection to the
+SDK's configured default. An explicit `OPENAI_MODEL` must be available to the
+signed-in account; an unavailable model is rejected rather than silently replaced.
+A model name available in the ChatGPT UI or the OpenAI API is not necessarily
+available through Codex. After signing in, inspect the account's advertised model
+IDs without sending a prompt or making an inference request:
+
+```sh
+uv run gsm-codex-models
+# Optional: include catalog entries marked hidden.
+uv run gsm-codex-models --include-hidden
+```
+
+The catalog is informational, not a guarantee of inference access. Its catalog
+default may also differ from the model selected in your saved Codex configuration.
+If a turn fails, the CLI now reports known Codex error categories and HTTP status
+codes with troubleshooting guidance. Raw provider error bodies are not printed,
+since they can contain credentials or source content. Model-unavailable, invalid
+request/schema and policy failures stop further decisions; no model is silently
+substituted. To remove an explicit model override, set `OPENAI_MODEL=codex-default`.
+`OPENAI_CODEX_HOME` optionally separates credentials and configuration from the
+usual Codex location. `OPENAI_CODEX_BIN` optionally selects a compatible runtime;
+otherwise the pinned runtime is selected automatically. The SDK runs Codex as a
+local subprocess using an installed runtime; no Node adapter is needed.
+
+If sign-in is needed, use the project's login command with the same environment
+(and `OPENAI_CODEX_HOME`, if set) as the research command:
+
+```sh
+uv run gsm-codex-login
+# Optional device-code flow and timeout in seconds:
+uv run gsm-codex-login --device-code --timeout 300
+```
+
+The login command accepts optional `--device-code` and `--timeout 300` arguments
+and signs in with a ChatGPT account, not an API key. The research command is
+unchanged:
+
+```sh
+uv run gsm --prompt "Find human ribosome profiling datasets on hiPSC"
+```
+
+ChatGPT Plus has plan limits and may use purchased ChatGPT credits; this is not
+unlimited or guaranteed-free usage. Token accounting and configured API-price
+estimates are not a Plus bill or a measure of remaining plan allowance (see Model
+usage and optional budgets below).
+
+### Why the Codex SDK, not ACP?
+
+| Interface | Role in this project |
+|---|---|
+| [Official Codex SDK](https://learn.chatgpt.com/docs/codex-sdk) | Pinned Python integration with Codex through its local app-server subprocess and ChatGPT authentication. |
+| [Agent Client Protocol (ACP)](https://agentclientprotocol.com/overview/introduction) | A client/agent interoperability protocol; not the transport used by this provider. |
+| [Codex app-server, runtime v0.180.0](https://github.com/openai/codex/blob/rust-v0.180.0/codex-rs/app-server/README.md) | Versioned runtime protocol, isolation and authentication reference. |
+
+The adapter preserves Sucher's **host-managed tool loop**: structured-output
+decisions request host tools or return a final answer. Each host decision uses
+one fresh, ephemeral, isolated Codex thread. The response must confirm isolation;
+if it does not, the adapter fails closed. No Codex-native tools, MCP tools or
+shell are exposed to the model. System instructions are supplied separately from
+the serialized, untrusted conversation and tool results.
+
+The SDK's stable high-level interface does not expose custom tool callbacks.
+The adapter therefore uses the experimental low-level `isolatedDynamicTools`
+capability for containment, rather than handing execution of Sucher's tools to
+Codex. This version-sensitive boundary is why the SDK/runtime is pinned.
+
+Existing workflow privacy rules still apply: prompts, source evidence and tool
+results go to the chosen provider, and Codex also keeps local authentication
+state. Ephemeral threads are **not a promise of zero logs or retention**; protect
+local credentials and artifacts and review provider policies. The app-server is
+intended for local/open-source integration. Hosted or commercial deployments
+require approved authentication as described in the official documentation;
+check those requirements before deployment rather than assuming this local
+sign-in setup authorizes every use.
 
 ## Sucher agent
 
@@ -42,8 +153,10 @@ instructions; those instructions do not replace the general discovery schema.
 
 Sucher can now load and execute the ten installed skills in `src/skills/`,
 search the web, fetch official source records/APIs, and parse cached evidence.
-The OpenCode model must support OpenAI-compatible function/tool calling. The
-agent sends tool results back to the model until it can produce a final answer.
+With OpenCode, the model must support OpenAI-compatible function/tool calling.
+With OpenAI, the Codex adapter uses structured-output host decisions as described
+above. In both cases, the host executes Sucher's tools and sends results back to
+the model until it can produce a final answer.
 
 ### Local CSV, TSV and Excel attachments
 
@@ -208,8 +321,8 @@ model as batches, and verification makes additional model/source requests.
 Lookups can send identifiers/query terms to external repositories or search
 providers. Smaller batches limit rows per conversation, not total work, cost,
 context size or scientific uncertainty; large inputs may require many calls,
-repeat lookups and substantial time/disk/API allowances. External calls still require connectivity,
-credentials where applicable, and provider availability.
+repeat lookups and substantial time/disk/provider allowances. External calls still
+require connectivity, credentials where applicable, and provider availability.
 
 Originals, staged values, raw submissions, evidence and logs persist locally;
 they are not anonymized by attachment handling. The manifest includes local
@@ -284,11 +397,13 @@ actual cost. Cache-write tokens use the normal input rate; separate provider
 cache-write surcharges are not handled. Repository/search charges and other
 non-model costs are outside this estimate.
 
-Limits are checked **before the next research or verification model request**
-using previously returned usage, without reserving or predicting the next call.
-An in-flight request may exceed either threshold; this is **not a hard billing
-cap**. Missing or partial core usage under any configured limit stops the next
-request rather than assuming zero. Without a limit, incomplete accounting remains
+Limits are checked **between host turns, before the next research or verification
+model call**, using previously returned usage, without reserving or predicting
+the next call. For Codex, they are not checked inside its internal inference;
+one SDK turn may involve multiple upstream model requests. An in-flight call
+may exceed either threshold; this is **not a hard billing cap**. Missing or
+partial core usage under any configured limit stops the next request rather than
+assuming zero. Without a limit, incomplete accounting remains
 visible but does not itself stop requests. Optional cached-read/cache-write
 counters remain unknown when unreported; a different cached-input rate makes the
 cost estimate unknown if the cached-read count is unavailable.
@@ -299,9 +414,20 @@ and stop reasons. Counts come from returned response usage (total can be the
 exact sum of reported input and output), not token estimates; cached and reasoning
 subsets are not added twice. Unknown totals/costs are reported as unknown, not
 zero; `known_*` subtotals are only lower bounds when accounting is incomplete.
+
+For Codex, recorded calls count **host-decision SDK turns**, not guaranteed
+upstream model request counts. Each fresh thread's returned usage totals are used
+once, avoiding cumulative-thread double counting. Tokens are tracked, but
+API-price-based USD estimates do not represent ChatGPT Plus billing, remaining
+allowance or purchased-credit balances. Codex transport, isolation and cleanup
+failures stop further decisions and leave unattempted verification targets pending.
+Usage received before a transport failure is preserved, but may be only a lower
+bound on the interrupted turn's actual consumption.
+
 Usage records exclude prompt/response bodies and credentials. If a failed or
-cancelled call returns no response usage, its tokens/charges are unavailable;
-absence from the journal does **not** mean it was unbilled.
+cancelled call returns no response usage, its tokens/charges are unknown, not
+zero; absence from the journal does **not** mean it was unbilled or consumed no
+plan allowance.
 
 Accounting storage failures stop further model requests even without a budget.
 The affected tracker remains unhealthy: repair storage and explicitly restore a
@@ -436,8 +562,9 @@ ignored by the web tools; direct HTTPS connectivity is required. Bundled skill
 clients may follow their upstream proxy/network behavior.
 
 Searches send query terms and public identifiers to external repositories/search
-providers; source excerpts and tool results are sent to your configured OpenCode
-model. Avoid including private sample metadata or secrets in research prompts.
+providers; source excerpts and tool results are sent to your configured
+provider's model. Avoid including private sample metadata or secrets in research
+prompts.
 
 ### Evidence and execution limits
 
@@ -565,21 +692,22 @@ assignment, FASTQ URL or biological pair.
 ### Verification configuration and cost
 
 By default, the verifier uses the configured extraction model with a separate
-session. To select a different model available through the **same API provider**,
-set the optional variable:
+session. To select a different model available through the **same provider**
+(and available to the signed-in account for OpenAI), set the optional variable:
 
 ```dotenv
 VERIFIER_MODEL=your-provider-supported-verifier-model
 ```
 
 This does not route requests to another provider or create new credentials.
-Research and verification share the run's usage tracker and optional pre-request
+Research and verification share the run's usage tracker and optional between-turn
 stop thresholds. Configured cost-estimation rates apply to both models, not their
-provider bills; there is no automatic per-model pricing (see Model usage and
-optional budgets above).
-Every resolvable target may cause a model request, and some official lookups need
-multiple requests. Verifying tens of thousands of datasets can take a long time
-and consume substantial API allowances/cost. There is no 3-lookup/5-claim cap or
+provider bills or ChatGPT plan allowance; there is no automatic per-model pricing
+(see Model usage and optional budgets above).
+Every resolvable target may cause a host model call, and some official lookups
+need multiple calls; a Codex SDK turn is not necessarily one upstream request.
+Verifying tens of thousands of datasets can take a long time and consume
+substantial provider allowances/cost. There is no 3-lookup/5-claim cap or
 new default whole-run deadline. Per-request timeouts, source rate pacing and
 existing web response safeguards still apply. Unsupported or incomplete sources
 never become passes just to finish the run.
@@ -654,7 +782,8 @@ rejected rather than silently reusing incompatible checks. A retry preserves the
 old `response.md`, extraction and verification artifacts, updates `status.json`
 with the latest attempt, and writes a warning-bearing `reviewed-report.md` inside
 the new attempt directory. Live retries contact repositories and the configured
-model and can incur API usage; they are not an offline repair of scientific claims.
+model and can consume provider allowance or incur charges; they are not an
+offline repair of scientific claims.
 
 Standalone deterministic artifact/scientific sample-pair validators and `.xlsx`
 **export** remain unimplemented. This is separate from supported CSV/TSV/XLSX/XLS

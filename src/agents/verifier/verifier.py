@@ -21,7 +21,7 @@ from agents.sucher.tools import ToolRuntime
 from agents.usage import UsageAccountingError, UsageBudgetExceeded, UsageTracker
 from agents.verifier.inventory import VerificationTarget, collect_targets, selection_audit
 from agents.verifier.sources import SourceDocument, VerificationSources, _PREVIEW
-from config import OpenCodeConfig
+from config import LLMConfig
 
 _EMPTY_VALUES = {"", "not reported", "not verified", "—", "-"}
 
@@ -116,7 +116,7 @@ def validate_checks(target: VerificationTarget, source: SourceDocument, raw: str
 class Verifier:
     """A separate source-checking context for EVERY recorded/reported dataset."""
 
-    def __init__(self, config_model: OpenCodeConfig, runtime: ToolRuntime, *,
+    def __init__(self, config_model: LLMConfig, runtime: ToolRuntime, *,
                  sources: VerificationSources | None = None,
                  on_update: Callable[[dict], None] | None = None,
                  retry_from: str | None = None,
@@ -532,6 +532,14 @@ class Verifier:
                                           "verification_scope": verification_scope(target),
                                           "identity_verified": False, "report_claims_verified": False,
                                           "error": self.runtime._redact(str(exc)), "checks": [], "corrections": []}
+                                if getattr(exc, "fatal", False) is True and code not in {429, 401, 403}:
+                                    record(result)
+                                    self.phase = "interrupted"
+                                    self.reason = (f"Model provider infrastructure failure at {target.accession}; "
+                                                   "stopped model requests. Remaining targets are pending, not negative results. "
+                                                   "Reported usage before a transport failure may be a lower bound. "
+                                                   f"Repair the provider before retrying with retry_from='{self.relative_directory}'.")
+                                    break
                                 if code in {429, 401, 403}:
                                     result["http_status"] = code
                                     record(result)
