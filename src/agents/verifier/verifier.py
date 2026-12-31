@@ -538,7 +538,8 @@ class Verifier:
                                     self.reason = (f"Model provider infrastructure failure at {target.accession}; "
                                                    "stopped model requests. Remaining targets are pending, not negative results. "
                                                    "Reported usage before a transport failure may be a lower bound. "
-                                                   f"Repair the provider before retrying with retry_from='{self.relative_directory}'.")
+                                                   f"Repair the provider before retrying with retry_from='{self.relative_directory}'. "
+                                                   + result["error"])
                                     break
                                 if code in {429, 401, 403}:
                                     result["http_status"] = code

@@ -74,9 +74,20 @@ uv run gsm-codex-models --include-hidden
 
 The catalog is informational, not a guarantee of inference access. Its catalog
 default may also differ from the model selected in your saved Codex configuration.
-If a turn fails, the CLI now reports known Codex error categories and HTTP status
-codes with troubleshooting guidance. Raw provider error bodies are not printed,
-since they can contain credentials or source content. Model-unavailable, invalid
+If a turn fails, the CLI preserves the original provider error message, error
+information, additional details and unknown fields, including errors labelled
+`other` or unrecognized categories. Credentials are redacted; the remaining
+payload is printed as JSON and retained in the run's `status.json` reason or
+verification error artifacts. JSON escaping prevents terminal control sequences
+from being executed. Error text is not truncated or replaced by a guessed
+category. Known categories can still add troubleshooting guidance and control
+stop behavior. Local structured-output validation failures also retain the
+redacted selected response, validation stage, turn/item identifiers and applicable
+call index or schema errors. The last explicit final-answer message takes
+precedence over later phase-less messages, matching the official SDK. Invalid
+outputs still execute no tools; there is no automatic repair or model retry.
+Protect these artifacts: error messages may include source or request content
+even after credential redaction. Model-unavailable, invalid
 request/schema and policy failures stop further decisions; no model is silently
 substituted. To remove an explicit model override, set `OPENAI_MODEL=codex-default`.
 `OPENAI_CODEX_HOME` optionally separates credentials and configuration from the
@@ -120,6 +131,20 @@ one fresh, ephemeral, isolated Codex thread. The response must confirm isolation
 if it does not, the adapter fails closed. No Codex-native tools, MCP tools or
 shell are exposed to the model. System instructions are supplied separately from
 the serialized, untrusted conversation and tool results.
+
+Codex decisions use an object-root envelope, `{"decision": ...}`, with separate
+final-answer and tool-call schema branches. Every call contains a tool name and
+schema-constrained **argument object**, never an `arguments_json` string. This
+removes the extra JSON decoding step that could fail when a model put trailing
+text or tool-protocol markers inside an otherwise valid outer response.
+Optional argument fields are nullable on the wire and omitted before dispatch
+when null. Open maps such as URL query parameters and arbitrary row-result maps
+use strict `entries` objects and are decoded back into ordinary dictionaries.
+The adapter validates the entire batch before returning any calls, then serializes
+arguments once for the existing host runtime, whose validation and execution
+controls remain in force. Legacy JSON-in-a-string decisions are rejected, not
+trimmed or partially executed. These wire-format changes do not require any
+`.env`, prompt, or OpenCode configuration changes.
 
 The SDK's stable high-level interface does not expose custom tool callbacks.
 The adapter therefore uses the experimental low-level `isolatedDynamicTools`

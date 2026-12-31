@@ -298,7 +298,10 @@ class ToolRuntime:
         for key, value in os.environ.items():
             if value and any(part in key.upper() for part in ("API_KEY", "TOKEN", "PASSWORD", "SECRET")):
                 text = text.replace(value, "[REDACTED]")
-        return re.sub(r"(?i)(api_key|access_token|password)=([^&\s\"<>]+)", r"\1=[REDACTED]", text)
+        return re.sub(
+            r"(?i)(api_key|access_token|password)=(?:\[REDACTED\](?=$|[&\s\"<>;,\\])|[^&\s\"<>]+)",
+            r"\1=[REDACTED]", text,
+        )
 
     def _save(self, name: str, content: str) -> str:
         self.workspace.mkdir(parents=True, exist_ok=True)
